@@ -98,15 +98,19 @@ pub fn capacity_for(locations: usize) -> usize {
 /// check would make a release disk-bound.
 const FLUSH_EVERY: usize = 1024;
 
-/// How long a buffered tail may sit unwritten once the room goes quiet.
+/// The longest a written record may sit in the buffer before it reaches the OS.
 ///
-/// **A count alone scales the wrong way for anything reading this file.** A busy
-/// room passes [`FLUSH_EVERY`] constantly and is always fresh; a quiet room
-/// reaches the disk only on the save tick, which is a `--save-interval` chosen
-/// for how much play a crash may lose and has nothing to do with how stale a
-/// reader may be. So the room where somebody is watching a feed go by (one
-/// check every few seconds) was the room whose file was worst, up to half a
-/// minute behind and then arriving in a burst.
+/// **A count alone scales the wrong way for anything reading this file.** Only
+/// a whole-room release passes [`FLUSH_EVERY`] quickly; everything slower
+/// reaches the disk on the save tick, which is a `--save-interval` chosen for
+/// how much play a crash may lose and has nothing to do with how stale a reader
+/// may be.
+///
+/// **This is a deadline from the last flush, not a quiet period.** Written as a
+/// per-message debounce it covered only the room that stops: a steady one, the
+/// case somebody is actually watching, restarted the timer with every record
+/// and so never fired. At eight checks a second the batch is a quarter of an
+/// hour away, and a web tail was reading a file minutes behind the room.
 ///
 /// This shortens the durability window rather than widening it: it is
 /// `BufWriter::flush` to the OS, not an `fsync`, so it moves a quiet room's tail
@@ -236,6 +240,9 @@ fn run(
 ) {
     let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
     let mut since_flush = 0usize;
+    // When the buffer last reached the OS. The flush window is measured from
+    // here and not from the last arrival: see the wait below.
+    let mut last_flush = std::time::Instant::now();
     // Reported once, at the end, rather than per record. A journal that lost
     // lines must say so *in the journal*, since that is the artifact somebody
     // reads later: a warning in a log stream this room may not even be
@@ -243,6 +250,24 @@ fn run(
     let mut reported_drops = 0u64;
 
     loop {
+        // **The window runs from the last flush, not from the last arrival**,
+        // and it is enforced here rather than only in the timeout arm below.
+        //
+        // Restarting it per message was the bug: a room whose gaps never reach
+        // `IDLE_FLUSH` never timed out at all, so a steady sync reached the
+        // disk only when the batch filled or the save tick came round. Eight
+        // checks a second is a quarter of an hour to [`FLUSH_EVERY`], which is
+        // what a web tail sitting minutes behind a busy room was reading.
+        //
+        // Checking before the wait is what covers the other end of the range: a
+        // queue with something in it always returns `Ok`, so a saturated writer
+        // never reaches a timeout arm however the deadline is computed.
+        if since_flush > 0 && last_flush.elapsed() >= IDLE_FLUSH {
+            let _ = out.flush();
+            since_flush = 0;
+            last_flush = std::time::Instant::now();
+        }
+
         // **Only wait on a timer when there is something to wait for.** With an
         // empty buffer this blocks exactly as it always did, so an idle room
         // wakes a thread no more often than a record arrives; the tick exists
@@ -254,13 +279,11 @@ fn run(
                 Err(_) => break,
             }
         } else {
-            match rx.recv_timeout(IDLE_FLUSH) {
+            match rx.recv_timeout(IDLE_FLUSH.saturating_sub(last_flush.elapsed())) {
                 Ok(message) => message,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = out.flush();
-                    since_flush = 0;
-                    continue;
-                }
+                // The flush belongs to the check at the top of the loop, which
+                // this now falls into with the window provably expired.
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         };
@@ -268,6 +291,7 @@ fn run(
             Message::Flush => {
                 let _ = out.flush();
                 since_flush = 0;
+                last_flush = std::time::Instant::now();
             }
             Message::Event(event) => {
                 // Already an object; serializing it is the whole render.
@@ -280,6 +304,7 @@ fn run(
                 if since_flush >= FLUSH_EVERY {
                     let _ = out.flush();
                     since_flush = 0;
+                    last_flush = std::time::Instant::now();
                 }
             }
             Message::Check(record) => {
@@ -294,6 +319,7 @@ fn run(
                 if since_flush >= FLUSH_EVERY {
                     let _ = out.flush();
                     since_flush = 0;
+                    last_flush = std::time::Instant::now();
                 }
             }
         }

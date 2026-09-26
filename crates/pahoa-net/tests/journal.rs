@@ -115,6 +115,48 @@ fn a_tail_below_the_batch_size_is_flushed_without_anybody_asking() {
     writer.finish();
 }
 
+/// **The gap the idle tick leaves: a room that never goes idle.**
+///
+/// The test above proves a *quiet* room's tail reaches the disk. The case that
+/// does not is the one in between, and it is the one somebody is actually
+/// watching: records arriving steadily, faster than the idle window but far
+/// slower than the batch. A sync is exactly that shape.
+///
+/// Reported from a web tail sitting minutes behind a busy room, which is what
+/// the arithmetic predicts: at this cadence the batch is twenty minutes away
+/// and the save tick is the only other thing that flushes.
+#[test]
+fn a_busy_room_does_not_hold_its_tail_until_the_batch_fills() {
+    let Some((data, names)) = seed() else {
+        eprintln!("SKIP: fixture {FIXTURE} not present");
+        return;
+    };
+    let dir = temp_dir("busy-flush");
+
+    let (journal, writer) = Journal::open(&dir, data, names).expect("opens");
+
+    // Eight records at 250 ms: every gap is under the idle window, so a timer
+    // restarted per record never fires, and eight is three orders of magnitude
+    // below the batch. Two seconds of a busy room.
+    for i in 0..8 {
+        journal.record(record(5_606_192 + i, 1, 1));
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+
+    let body = std::fs::read_to_string(dir.join(FILE_NAME)).expect("journal exists");
+    let lines = body.lines().count();
+    assert!(
+        lines >= 4,
+        "after two seconds of steady checks the file holds {lines} of 8: the \
+         flush window is being restarted by each arrival instead of running \
+         from the last flush, so a room that never falls quiet reaches the \
+         disk only on the save tick"
+    );
+
+    drop(journal);
+    writer.finish();
+}
+
 #[test]
 fn a_record_carries_resolved_names_for_both_sides() {
     let Some((data, names)) = seed() else {
