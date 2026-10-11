@@ -1492,6 +1492,8 @@ mod filters {
     fn bounce(tags: &[&str]) -> pahoa_proto::ClientPacket {
         pahoa_proto::ClientPacket::Bounce(
             pahoa_proto::client::Bounce {
+                teams: pahoa_proto::Arg::Missing,
+                operator: pahoa_proto::Arg::Missing,
                 games: pahoa_proto::Arg::Missing,
                 slots: pahoa_proto::Arg::Ok(vec![]),
                 tags: pahoa_proto::Arg::Ok(tags.iter().map(|t| t.to_string()).collect()),

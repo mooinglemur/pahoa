@@ -75,6 +75,40 @@ const LINKS: &[(&str, &str, &str)] = &[
     ("TrapLink", "traplink", "trap_name"),
 ];
 
+/// How a [`cmd::Bounce`]'s conditions are chained (`MultiServer.py:2252-2264`).
+///
+/// New in 0.6.8. `Legacy` is the default and what every client written before
+/// it gets without asking, so the name is not a deprecation: it is the only
+/// rule those clients were ever written against, and it stays exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BounceOperator {
+    /// `teams and (games or slots or tags)`.
+    Legacy,
+    Or,
+    And,
+}
+
+impl BounceOperator {
+    /// `None` is the refusal, covering both an unrecognized name and a
+    /// non-string: the reference reads this with `args.get("operator",
+    /// "legacy")` and compares with `==`, so neither reaches its list-format
+    /// check and both fall out of the same `if`/`elif` chain.
+    ///
+    /// Compared exactly, as the reference does: `"OR"` is not `or`.
+    fn parse(arg: &pahoa_proto::Arg<String>) -> Option<Self> {
+        match arg {
+            pahoa_proto::Arg::Missing => Some(Self::Legacy),
+            pahoa_proto::Arg::Ok(name) => match name.as_str() {
+                "legacy" => Some(Self::Legacy),
+                "or" => Some(Self::Or),
+                "and" => Some(Self::And),
+                _ => None,
+            },
+            pahoa_proto::Arg::Wrong => None,
+        }
+    }
+}
+
 /// `PrintJSON` packets per broadcast frame.
 ///
 /// Chosen by Archipelago to sit near the compression window without producing
@@ -1243,15 +1277,16 @@ impl Room {
         let (team, sender_slot) = (sender.team, sender.slot);
 
         // Each filter is validated whole, with its own message, and a bad one
-        // is answered rather than fatal (`MultiServer.py:2185-2211`). The
+        // is answered rather than fatal (`MultiServer.py:2220-2238`). The
         // reference does not distinguish "not a list" from "an element of the
         // wrong type", so neither does this.
         // Checked in the reference's own order, since only the first is
-        // reported.
+        // reported, and `teams` now leads it.
         let malformed = [
-            (args.games.is_wrong(), "Games"),
-            (args.tags.is_wrong(), "Tags"),
-            (args.slots.is_wrong(), "Slots"),
+            (args.teams.is_wrong(), "teams"),
+            (args.games.is_wrong(), "games"),
+            (args.tags.is_wrong(), "tags"),
+            (args.slots.is_wrong(), "slots"),
         ]
         .into_iter()
         .find_map(|(wrong, which)| wrong.then_some(which));
@@ -1259,24 +1294,74 @@ impl Room {
             self.bad_arguments(
                 conn,
                 "Bounce",
-                format!("Bounce: {which} list provided did not have the correct format."),
+                // Quoted and lower-case since 0.6.8; it was `Games` before.
+                format!("Bounce: \"{which}\" list provided did not have the correct format."),
                 out,
             );
             return;
         }
-        // An absent filter is an empty one (`args.get("games", [])`).
-        let games = args.games.ok().unwrap_or_default();
-        let slots = args.slots.ok().unwrap_or_default();
-        let tags = args.tags.ok().unwrap_or_default();
-        // No filters at all matches nobody, which is what an empty `any()` does.
+
+        let Some(operator) = BounceOperator::parse(&args.operator) else {
+            // The reference's own text, minus its `Found: {operator}` clause:
+            // that interpolates the *`operator` module* rather than the
+            // client's value (`MultiServer.py:2261`), so it carries no
+            // information about the request and leaks the server's Python
+            // path. Dropping it reproduces what the reference actually tells a
+            // client, which is nothing.
+            self.bad_arguments(
+                conn,
+                "Bounce",
+                "Bounce: Unknown operator. Supported: legacy, or, and.".to_string(),
+                out,
+            );
+            return;
+        };
+
+        // **Absent and empty are different answers.** An absent key contributes
+        // no condition; a present empty one contributes a condition nothing
+        // satisfies. Under `legacy` and `or` the two coincide, and under `and`
+        // they are opposites, which is what the 0.6.8 docs mean by "a
+        // completely missing key evaluates as True".
+        //
+        // `teams` is the exception: absent means the sender's own team, so it
+        // is always a condition.
+        let teams: Vec<u32> = match args.teams.ok() {
+            Some(list) => list.into_iter().map(|t| t.0).collect(),
+            None => vec![team],
+        };
+        let games = args.games.ok();
+        let tags = args.tags.ok();
+        let slots: Option<Vec<u32>> = args
+            .slots
+            .ok()
+            .map(|list| list.into_iter().map(|s| s.0).collect());
+
         let targets: Vec<ConnId> = self
             .clients
             .values()
-            .filter(|c| c.auth && c.team == team)
+            .filter(|c| c.auth)
             .filter(|c| {
-                slots.contains(&c.slot)
-                    || tags.iter().any(|t| c.tags.contains(t))
-                    || games.contains(&self.slot_game(c.slot))
+                // Only the conditions the client actually named. `games` sits
+                // behind its own `Option` rather than being folded in with the
+                // others because `slot_game` allocates, and the bounces that
+                // matter at volume (every DeathLink) name tags, not games.
+                let named = [
+                    slots.as_ref().map(|s| s.contains(&c.slot)),
+                    tags.as_ref().map(|t| t.iter().any(|x| c.tags.contains(x))),
+                    games.as_ref().map(|g| g.contains(&self.slot_game(c.slot))),
+                ];
+                let on_team = teams.contains(&c.team);
+                match operator {
+                    // `teams and (games or slots or tags)`, the 0.6.7 rule.
+                    BounceOperator::Legacy => on_team && named.into_iter().flatten().any(|hit| hit),
+                    // Teams joins the chain, so a bounce that does not name one
+                    // reaches the sender's whole team however narrow the rest
+                    // of it looks.
+                    BounceOperator::Or => on_team || named.into_iter().flatten().any(|hit| hit),
+                    // `all` over nothing is true, which is how an `and` naming
+                    // no condition but `teams` addresses the whole team.
+                    BounceOperator::And => on_team && named.into_iter().flatten().all(|hit| hit),
+                }
             })
             .map(|c| c.id)
             .collect();
@@ -1296,7 +1381,7 @@ impl Room {
         // explain. See `LINKS`.
         if let Some((_, kind, payload)) = LINKS
             .iter()
-            .find(|(tag, _, _)| tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
+            .find(|(tag, _, _)| tags.iter().flatten().any(|t| t.eq_ignore_ascii_case(tag)))
         {
             let data = args.data.as_object();
             // Cloned rather than stringified, so `amount` stays a number and

@@ -164,16 +164,38 @@ pub struct GetDataPackage {
 
 /// Each filter is validated as a whole: not a list, or any element of the
 /// wrong type, produces the same `InvalidPacket` with its own text
-/// (`MultiServer.py:2185-2211`). One `Arg` per filter says exactly that, since
+/// (`MultiServer.py:2220-2238`). One `Arg` per filter says exactly that, since
 /// the reference draws no line between the two failures.
+///
+/// **`Missing` and an empty list are different answers here**, which is new in
+/// 0.6.8 and is the whole of what `operator: "and"` turns on: an absent key
+/// contributes no condition at all, while a present empty one is a condition
+/// nothing can satisfy. [`Arg`] already draws that line, so the handler reads
+/// it straight off.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Bounce {
+    /// Absent means the sender's own team, not "every team"
+    /// (`MultiServer.py:2245`).
+    #[serde(default)]
+    pub teams: Arg<Vec<lenient::U32>>,
     #[serde(default)]
     pub games: Arg<Vec<String>>,
+    /// Lenient for the same reason `teams` is: the reference validates these
+    /// with `isinstance(entry, int)`, and `bool` is a subclass of `int` in
+    /// Python, so `[true]` is a request for slot 1 rather than an error.
     #[serde(default)]
-    pub slots: Arg<Vec<u32>>,
+    pub slots: Arg<Vec<lenient::U32>>,
     #[serde(default)]
     pub tags: Arg<Vec<String>>,
+    /// `legacy` (the default), `or`, or `and`. Compared exactly, as the
+    /// reference does, so `"OR"` is not a spelling of `or`.
+    ///
+    /// A non-string is [`Arg::Wrong`] and takes the same path as an
+    /// unrecognized name: the reference reads it with `args.get(...)` and
+    /// falls through its own `if`/`elif` chain to the unknown-operator
+    /// refusal, never to the list-format one.
+    #[serde(default)]
+    pub operator: Arg<String>,
     #[serde(default)]
     pub data: Value,
 }

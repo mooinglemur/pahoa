@@ -346,6 +346,8 @@ fn a_bounce_reaches_everyone_carrying_the_tag_including_the_sender() {
         a,
         ClientPacket::Bounce(
             cmd::Bounce {
+                teams: Arg::Missing,
+                operator: Arg::Missing,
                 games: Arg::Missing,
                 slots: Arg::Missing,
                 tags: Arg::Ok(vec!["DeathLink".into()]),
@@ -389,6 +391,8 @@ fn a_bounce_with_no_filters_reaches_nobody() {
         conn,
         ClientPacket::Bounce(
             cmd::Bounce {
+                teams: Arg::Missing,
+                operator: Arg::Missing,
                 games: Arg::Missing,
                 slots: Arg::Missing,
                 tags: Arg::Missing,
@@ -401,6 +405,205 @@ fn a_bounce_with_no_filters_reaches_nobody() {
 
     // Matching is `any()` over the filters, so no filters matches nothing.
     assert!(echoes(&sink, conn, &room).is_empty());
+}
+
+// --- 0.6.8's `operator` and `teams` ---------------------------------------
+
+/// Three clients, the first two tagged `DeathLink`, returned with their slots.
+///
+/// The shape every operator test wants: a tag that separates the room, so
+/// "which clients matched" is a question with three different right answers
+/// depending on how the conditions are chained.
+fn three_clients(room: &mut Room, data: &pahoa_multidata::MultiData) -> Vec<(ConnId, u32)> {
+    let players: Vec<(u32, String, String)> = data
+        .player_slots()
+        .map(|(s, i)| (*s, i.name.clone(), i.game.clone()))
+        .take(3)
+        .collect();
+    let mut out = Vec::new();
+    for (index, (slot, name, game)) in players.iter().enumerate() {
+        let conn = join(room, index as u64 + 1, name, game, 0b001);
+        if index < 2 {
+            room.handle(
+                conn,
+                ClientPacket::ConnectUpdate(cmd::ConnectUpdate {
+                    items_handling: Arg::Missing,
+                    tags: Some(vec!["AP".into(), "DeathLink".into()]),
+                }),
+                &mut Recorder::default(),
+            );
+        }
+        out.push((conn, *slot));
+    }
+    out
+}
+
+fn bounce(room: &mut Room, from: ConnId, fields: &[(&str, Value)]) -> Recorder {
+    let mut args = cmd::Bounce {
+        teams: Arg::Missing,
+        operator: Arg::Missing,
+        games: Arg::Missing,
+        slots: Arg::Missing,
+        tags: Arg::Missing,
+        data: json!({}),
+    };
+    for (name, value) in fields {
+        match *name {
+            "teams" => args.teams = Arg::Ok(serde_json::from_value(value.clone()).unwrap()),
+            "slots" => args.slots = Arg::Ok(serde_json::from_value(value.clone()).unwrap()),
+            "tags" => args.tags = Arg::Ok(serde_json::from_value(value.clone()).unwrap()),
+            "games" => args.games = Arg::Ok(serde_json::from_value(value.clone()).unwrap()),
+            "operator" => args.operator = Arg::Ok(value.as_str().unwrap().to_string()),
+            other => panic!("unknown field {other}"),
+        }
+    }
+    let mut sink = Recorder::default();
+    room.handle(
+        from,
+        ClientPacket::Bounce(args, raw("Bounce", fields)),
+        &mut sink,
+    );
+    sink
+}
+
+/// **`or` chains `teams` in with the rest, and `teams` defaults to your own.**
+///
+/// So an `or` that names one narrow condition still reaches the whole team,
+/// which reads like a bug and is what `MultiServer.py:2271-2275` does: the
+/// teams condition is in the list, and `any()` is satisfied by it alone.
+#[test]
+fn an_or_bounce_reaches_the_senders_whole_team() {
+    if skip_without(FIXTURE) {
+        return;
+    }
+    let data = load(FIXTURE).unwrap();
+    let mut room = room_for(data.clone(), RoomOptions::default());
+    let clients = three_clients(&mut room, &data);
+
+    let sink = bounce(
+        &mut room,
+        clients[0].0,
+        &[("operator", json!("or")), ("tags", json!(["DeathLink"]))],
+    );
+
+    for (conn, slot) in &clients {
+        assert_eq!(
+            echoes(&sink, *conn, &room).len(),
+            1,
+            "slot {slot} is on the sender's team, so `or` reaches it"
+        );
+    }
+}
+
+/// `and` requires every condition the client *named*, and an absent key names
+/// none: `all()` over an empty list is true, which is how the teams default
+/// alone addresses a whole team.
+#[test]
+fn an_and_bounce_requires_every_named_condition() {
+    if skip_without(FIXTURE) {
+        return;
+    }
+    let data = load(FIXTURE).unwrap();
+    let mut room = room_for(data.clone(), RoomOptions::default());
+    let clients = three_clients(&mut room, &data);
+    let (first, _) = clients[0];
+    let (second, second_slot) = clients[1];
+    let (third, _) = clients[2];
+
+    // Tagged *and* that slot: only the second client is both.
+    let sink = bounce(
+        &mut room,
+        first,
+        &[
+            ("operator", json!("and")),
+            ("tags", json!(["DeathLink"])),
+            ("slots", json!([second_slot])),
+        ],
+    );
+    assert_eq!(echoes(&sink, second, &room).len(), 1, "tagged and named");
+    assert!(
+        echoes(&sink, first, &room).is_empty(),
+        "tagged, but not the named slot"
+    );
+    assert!(
+        echoes(&sink, third, &room).is_empty(),
+        "the named slot would have matched, but the tag does not"
+    );
+
+    // No conditions but the defaulted team: `all([])` is true.
+    let sink = bounce(&mut room, first, &[("operator", json!("and"))]);
+    for (conn, _) in &clients {
+        assert_eq!(
+            echoes(&sink, *conn, &room).len(),
+            1,
+            "an `and` naming nothing is the whole team"
+        );
+    }
+}
+
+/// **The distinction `and` exists to expose**: a key that is absent is not a
+/// condition, while a key that is present and empty is one nothing satisfies.
+/// Under `legacy` the two are indistinguishable, which is why this is new.
+#[test]
+fn an_empty_list_is_not_the_same_as_an_absent_one() {
+    if skip_without(FIXTURE) {
+        return;
+    }
+    let data = load(FIXTURE).unwrap();
+    let mut room = room_for(data.clone(), RoomOptions::default());
+    let clients = three_clients(&mut room, &data);
+    let first = clients[0].0;
+
+    let sink = bounce(
+        &mut room,
+        first,
+        &[("operator", json!("and")), ("tags", json!([]))],
+    );
+    for (conn, _) in &clients {
+        assert!(
+            echoes(&sink, *conn, &room).is_empty(),
+            "an empty tag list matches nobody"
+        );
+    }
+
+    // And an empty `teams` refuses everyone even though it is the condition
+    // that otherwise defaults to the sender's own.
+    let sink = bounce(
+        &mut room,
+        first,
+        &[("teams", json!([])), ("tags", json!(["DeathLink"]))],
+    );
+    for (conn, _) in &clients {
+        assert!(
+            echoes(&sink, *conn, &room).is_empty(),
+            "an empty team list matches nobody"
+        );
+    }
+}
+
+/// `isinstance(entry, int)` takes a boolean, because `bool` subclasses `int`
+/// in Python. `[true]` is therefore a request for slot 1, not a malformed
+/// list, and refusing it would be the strictness that keeps costing clients
+/// their connection.
+#[test]
+fn a_boolean_slot_id_is_slot_one() {
+    if skip_without(FIXTURE) {
+        return;
+    }
+    let data = load(FIXTURE).unwrap();
+    let mut room = room_for(data.clone(), RoomOptions::default());
+    let clients = three_clients(&mut room, &data);
+    let slot_one = clients
+        .iter()
+        .find(|(_, slot)| *slot == 1)
+        .expect("the fixture's first player is slot 1");
+
+    let sink = bounce(&mut room, clients[0].0, &[("slots", json!([true]))]);
+    assert_eq!(
+        echoes(&sink, slot_one.0, &room).len(),
+        1,
+        "`true` is 1, so slot 1 is the target"
+    );
 }
 
 #[test]

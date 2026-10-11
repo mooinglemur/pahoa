@@ -152,7 +152,7 @@ fn unknown_locations_are_not_journaled() {
 
 // --- everything that is not a check --------------------------------------
 
-use pahoa_proto::{Arg, ClientPacket, client as cmd};
+use pahoa_proto::{Arg, ClientPacket, client as cmd, lenient};
 
 fn say(text: &str) -> ClientPacket {
     ClientPacket::Say(cmd::Say {
@@ -361,8 +361,10 @@ fn a_deathlink_is_journaled_and_an_ordinary_bounce_is_not() {
     let bounce = |tags: &[&str]| {
         ClientPacket::Bounce(
             cmd::Bounce {
+                teams: Arg::Missing,
+                operator: Arg::Missing,
                 games: Arg::Missing,
-                slots: Arg::Ok(vec![slot]),
+                slots: Arg::Ok(vec![lenient::U32(slot)]),
                 tags: Arg::Ok(tags.iter().map(|t| t.to_string()).collect()),
                 data: serde_json::json!({"cause": "fell in a pit", "source": "someone"}),
             },
@@ -759,8 +761,10 @@ fn a_traplink_is_journaled_beside_deathlink() {
     let bounce = |tag: &str, data: serde_json::Value| {
         ClientPacket::Bounce(
             cmd::Bounce {
+                teams: Arg::Missing,
+                operator: Arg::Missing,
                 games: Arg::Missing,
-                slots: Arg::Ok(vec![slot]),
+                slots: Arg::Ok(vec![lenient::U32(slot)]),
                 tags: Arg::Ok(vec![tag.to_string()]),
                 data,
             },
@@ -840,8 +844,10 @@ fn a_ringlink_is_relayed_but_never_journaled() {
         conn,
         ClientPacket::Bounce(
             cmd::Bounce {
+                teams: Arg::Missing,
+                operator: Arg::Missing,
                 games: Arg::Missing,
-                slots: Arg::Ok(vec![slot]),
+                slots: Arg::Ok(vec![lenient::U32(slot)]),
                 tags: Arg::Ok(vec!["RingLink".to_string()]),
                 data: serde_json::json!({"source": 1787157140.5, "amount": -25}),
             },
@@ -897,8 +903,10 @@ fn a_link_records_the_authenticated_sender_not_the_clients_claim() {
         conn,
         ClientPacket::Bounce(
             cmd::Bounce {
+                teams: Arg::Missing,
+                operator: Arg::Missing,
                 games: Arg::Missing,
-                slots: Arg::Ok(vec![slot]),
+                slots: Arg::Ok(vec![lenient::U32(slot)]),
                 tags: Arg::Ok(vec!["DeathLink".to_string()]),
                 // A client naming somebody who is not the sender, which nothing
                 // in the protocol prevents.
@@ -1304,8 +1312,10 @@ fn a_string_source_is_still_recorded() {
         conn,
         ClientPacket::Bounce(
             cmd::Bounce {
+                teams: Arg::Missing,
+                operator: Arg::Missing,
                 games: Arg::Missing,
-                slots: Arg::Ok(vec![slot]),
+                slots: Arg::Ok(vec![lenient::U32(slot)]),
                 tags: Arg::Ok(vec!["DeathLink".to_string()]),
                 data: serde_json::json!({"source": "MooingYacht", "cause": "a pit"}),
             },

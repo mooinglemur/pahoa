@@ -109,18 +109,52 @@ fn a_wrongly_typed_argument_is_answered_where_the_reference_guards_it() {
         (r#"[{"cmd":"Set","operations":[]}]"#, "Set"),
         (r#"[{"cmd":"Set","key":"k","operations":7}]"#, "Set"),
         (r#"[{"cmd":"Set","key":"k"}]"#, "Set"),
-        // Each `Bounce` filter carries its own message (`:2185-2211`).
+        // Each `Bounce` filter carries its own message (`:2220-2238`). The
+        // names are quoted and lower-case since 0.6.8; they were capitalized
+        // and bare before, and `teams` is new.
+        (
+            r#"[{"cmd":"Bounce","teams":["x"],"data":{}}]"#,
+            "Bounce: \"teams\" list provided did not have the correct format.",
+        ),
         (
             r#"[{"cmd":"Bounce","games":"Timespinner","data":{}}]"#,
-            "Bounce: Games list provided did not have the correct format.",
+            "Bounce: \"games\" list provided did not have the correct format.",
         ),
         (
             r#"[{"cmd":"Bounce","tags":[7],"data":{}}]"#,
-            "Bounce: Tags list provided did not have the correct format.",
+            "Bounce: \"tags\" list provided did not have the correct format.",
         ),
         (
             r#"[{"cmd":"Bounce","slots":["x"],"data":{}}]"#,
-            "Bounce: Slots list provided did not have the correct format.",
+            "Bounce: \"slots\" list provided did not have the correct format.",
+        ),
+        // `teams` leads the check, so it is the one reported when several are
+        // wrong at once: only the first failure is sent (`:2220-2238`).
+        (
+            r#"[{"cmd":"Bounce","teams":["x"],"games":7,"slots":"y","data":{}}]"#,
+            "Bounce: \"teams\" list provided did not have the correct format.",
+        ),
+        // A float id is refused where an integer or a boolean is taken: the
+        // reference tests these with `isinstance(entry, int)`, and `bool` is a
+        // subclass of `int` in Python while `float` is not.
+        (
+            r#"[{"cmd":"Bounce","slots":[1.5],"data":{}}]"#,
+            "Bounce: \"slots\" list provided did not have the correct format.",
+        ),
+        // An unknown operator, and a non-string one, take the same path: the
+        // reference reads it with `args.get` and falls out of its `if`/`elif`
+        // chain rather than reaching the list checks (`:2252-2264`).
+        (
+            r#"[{"cmd":"Bounce","operator":"xor","slots":[1],"data":{}}]"#,
+            "Bounce: Unknown operator. Supported: legacy, or, and.",
+        ),
+        (
+            r#"[{"cmd":"Bounce","operator":"OR","slots":[1],"data":{}}]"#,
+            "Bounce: Unknown operator. Supported: legacy, or, and.",
+        ),
+        (
+            r#"[{"cmd":"Bounce","operator":7,"slots":[1],"data":{}}]"#,
+            "Bounce: Unknown operator. Supported: legacy, or, and.",
         ),
         // `isinstance` on all three at once (`:2126`).
         (

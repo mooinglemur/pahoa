@@ -392,6 +392,8 @@ fn deathlink() -> ClientPacket {
     raw.insert("data".into(), serde_json::json!({"cause": "a test"}));
     ClientPacket::Bounce(
         cmd::Bounce {
+            teams: Arg::Missing,
+            operator: Arg::Missing,
             games: Arg::Missing,
             slots: Arg::Missing,
             tags: Arg::Ok(vec!["DeathLink".to_string()]),
