@@ -438,7 +438,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "pahoa"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mimalloc",
  "pahoa-multidata",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "pahoa-datastore"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "pahoa-multidata"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "pahoa-pickle",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "pahoa-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "pahoa-pickle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "thiserror",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "pahoa-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pahoa-multidata",
  "serde",
@@ -518,14 +518,14 @@ dependencies = [
 
 [[package]]
 name = "pahoa-pyrandom"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "pahoa-room"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "pahoa-datastore",

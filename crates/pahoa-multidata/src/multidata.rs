@@ -33,7 +33,7 @@ pub const MAX_FORMAT_VERSION: u8 = 3;
 ///
 /// `pahoa_room::SERVER_VERSION` is derived from this one rather than written
 /// out again, so the wire and the load-time check cannot disagree.
-pub const SERVER_VERSION: Version = Version::new(0, 6, 7);
+pub const SERVER_VERSION: Version = Version::new(0, 6, 8);
 
 /// Most decompressed pickle this will inflate before refusing the file.
 ///

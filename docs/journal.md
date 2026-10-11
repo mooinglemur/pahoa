@@ -41,8 +41,8 @@ line for it names no slot and never could. The actor, which does know the slot,
 writes it here.
 
 ```json
-{"type":"started","at":1787844931.943,"version":"0.1.0","build_rev":"497b5e1"}
-{"type":"stopped","at":1787845029.761,"reason":"SIGTERM","version":"0.1.0","build_rev":"497b5e1"}
+{"type":"started","at":1787844931.943,"version":"0.2.0","build_rev":"497b5e1"}
+{"type":"stopped","at":1787845029.761,"reason":"SIGTERM","version":"0.2.0","build_rev":"497b5e1"}
 {"type":"connected","at":1787157140.101,"team":0,"slot":1,"player":"amperketBalala",
  "game":"Balatro","version":"0.6.8","tags":["AP"]}
 {"type":"goal","at":1787159999.002,"team":0,"slot":1,"player":"amperketBalala","game":"Balatro"}
