@@ -296,6 +296,16 @@ its own names. The one thing Archipelago serializes nowhere is each world's
 checkout by `tools/export-datapackage.py`. A game absent from it hints
 everything, which is what the reference gives a world that sets none.
 
+**A `GetDataPackage` has to name the games it wants.** A request that omits
+`games`, or sends it empty, is answered with an empty package rather than the
+whole thing. That changed in Archipelago 0.6.8 and pahoa follows it; the
+protocol document still describes `games` as merely optional, so a client
+written against the document, or against any server older than 0.6.8, will
+find its package suddenly empty and has to start listing names. The games are
+in `RoomInfo.datapackage_checksums`, which is also how a client knows which of
+them its cache already holds. `exclusions`, deprecated since 0.5.0, went with
+the same change and is no longer honored.
+
 The trade is that the blacklist tracks the pahoa build rather than the apworld
 that generated the seed, so a world newly adding one needs a pahoa release to be
 honored. Two worlds set one today and both have for years. A seed whose package

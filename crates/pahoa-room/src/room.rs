@@ -1005,17 +1005,23 @@ impl Room {
         args: cmd::GetDataPackage,
         out: &mut dyn EffectSink,
     ) {
-        let wanted: Vec<&str> = match (&args.games, &args.exclusions) {
-            (Some(games), _) => games.iter().map(String::as_str).collect(),
-            // Deprecated, past its own removal TODO, still honored.
-            (None, Some(excluded)) => self
-                .datapackage
-                .games()
-                .map(|(g, _)| g.as_str())
-                .filter(|g| !excluded.iter().any(|e| e == g))
-                .collect(),
-            (None, None) => self.datapackage.games().map(|(g, _)| g.as_str()).collect(),
-        };
+        // **An absent `games` selects nothing, and so does an empty one.**
+        //
+        // Both the whole-package fallback and the `exclusions` filter were
+        // dropped in 0.6.8 (`MultiServer.py:2026-2031`, by way of commit
+        // 5442df64: "the back compat for GetDataPackage without games was
+        // finally dropped"). What is left is a set intersection against
+        // `args.get("games", [])`, which for a request that names nothing is
+        // an intersection with the empty set.
+        //
+        // The protocol doc was not updated and still calls `games` merely
+        // optional, so this reads like a bug and is not one: it is a removal
+        // upstream had been planning, and `exclusions` had carried its own
+        // removal TODO since 0.5.0. A client that asked for everything by
+        // asking for nothing now has to name what it wants, which on a
+        // hundred-game room is the difference between a 7 MB reply and a
+        // small one.
+        let wanted: Vec<&str> = args.games.iter().flatten().map(String::as_str).collect();
 
         out.send(
             conn,

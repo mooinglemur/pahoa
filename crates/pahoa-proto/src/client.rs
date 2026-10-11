@@ -154,12 +154,15 @@ pub struct Say {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct GetDataPackage {
+    /// Absent is not "everything": since 0.6.8 the reference intersects with
+    /// `args.get("games", [])`, so a request naming nothing selects nothing.
+    ///
+    /// `exclusions` used to sit beside this and is gone with the same change.
+    /// It is deliberately not parsed-and-ignored: a client still sending it
+    /// means something by it, and answering an empty package is a clearer
+    /// signal than silently honoring half a request.
     #[serde(default)]
     pub games: Option<Vec<String>>,
-    /// Undocumented, past its own removal TODO, and still honored by the
-    /// reference server (`MultiServer.py:1943`, `:1950-1957`).
-    #[serde(default)]
-    pub exclusions: Option<Vec<String>>,
 }
 
 /// Each filter is validated as a whole: not a list, or any element of the
