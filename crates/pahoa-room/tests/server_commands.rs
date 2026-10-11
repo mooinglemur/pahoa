@@ -406,6 +406,60 @@ fn changing_check_points_pushes_each_slot_its_own_recomputed_total() {
     );
 }
 
+/// The other half of [`Push::PerSlot`], and the half that can break quietly.
+///
+/// `hint_cost` and `location_check_points` share the per-slot push and differ
+/// only in which field it carries, so a mix-up there sends a client the right
+/// number under the wrong name and nothing fails: the client keeps its old
+/// value for both. Asserting the *absent* field is what catches it.
+#[test]
+fn changing_hint_cost_pushes_that_field_and_not_the_other() {
+    if skip_without(FIXTURE) {
+        return;
+    }
+    let data = load(FIXTURE).unwrap();
+    let (slot, name, game) = first_player(&data);
+    let mut room = room_for(
+        data.clone(),
+        RoomOptions {
+            location_check_points: 1,
+            server_password: Some(SERVER_PASSWORD.to_string()),
+            ..Default::default()
+        },
+    );
+    let conn = join(&mut room, 1, &name, &game, 0b111);
+    login(&mut room, conn);
+
+    // Points to carry, so "hint_points was sent" is not satisfied by a zero
+    // that would have been there regardless.
+    let locations: Vec<i64> = data
+        .locations
+        .for_slot(slot)
+        .iter()
+        .take(5)
+        .map(|e| e.location)
+        .collect();
+    let mut sink = Recorder::default();
+    room.register_location_checks((0, slot), &locations, &mut sink);
+
+    sink.clear();
+    room.handle(conn, say("!admin /option hint_cost 42"), &mut sink);
+
+    let updates = room_updates(&sink, conn, &room);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].hint_cost, Some(42));
+    assert_eq!(
+        updates[0].location_check_points, None,
+        "the other per-slot option rode along, so the fields are crossed"
+    );
+    assert_eq!(
+        updates[0].hint_points,
+        Some(room.slot_points((0, slot))),
+        "a hint_cost change still restates the slot's points, since the cost \
+         is a percentage of its own location count"
+    );
+}
+
 #[test]
 fn options_with_no_client_representation_push_nothing() {
     if skip_without(FIXTURE) {
