@@ -650,6 +650,84 @@ async fn a_send_filter_keeps_one_print_type_away_from_a_client() {
     server.shutdown().await;
 }
 
+/// **The same seam for `bounce`, which nothing else covers.**
+///
+/// Every other `to_slot` test names `print_json`, so the half of
+/// [`pahoa_room::filter::outbound_tag`] that recognizes a `Bounced` relay, and
+/// reads its labels out of the packet's own `tags` array rather than off a
+/// typed field, had no end-to-end evidence behind it. The `from_slot` direction
+/// is well used and proves nothing about this one: it runs in the room against
+/// the *client's* `Bounce`, where the tags are an argument, while this runs in
+/// a shard against the room's `Bounced`, where they are whatever survived the
+/// echo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_filter_keeps_one_bounce_tag_away_from_a_client() {
+    let Some(data) = load(FIXTURE) else {
+        eprintln!("SKIP: fixture {FIXTURE} not present");
+        return;
+    };
+    let (slot, name, game) = first_player(&data);
+    let server = start_filtered(
+        data,
+        RoomOptions::default(),
+        Some(json!([{"direction": "to_slot", "kind": "bounce", "tag": "DeathLink"}])),
+    )
+    .await;
+
+    let mut client = Client::connect(server.local_addr).await;
+    client.wait_for("RoomInfo").await;
+    client.send(connect_packet(&name, &game, 0b111)).await;
+    client.wait_for("Connected").await;
+
+    // Addressed to this slot, so one client is the whole round trip. The
+    // filtered one first, then the control, which the ordering guarantee makes
+    // meaningful: both are the same kind on the same path, so the control
+    // arriving proves the first was dropped rather than merely slower.
+    client
+        .send(json!([{
+            "cmd": "Bounce", "slots": [slot],
+            "tags": ["DeathLink"], "data": {"source": "test"},
+        }]))
+        .await;
+    client
+        .send(json!([{
+            "cmd": "Bounce", "slots": [slot],
+            "tags": ["TrapLink"], "data": {"source": "test"},
+        }]))
+        .await;
+
+    let mut saw_filtered = false;
+    let mut saw_control = false;
+    for _ in 0..30 {
+        for packet in client.recv_frame().await {
+            if packet["cmd"] != json!("Bounced") {
+                continue;
+            }
+            let tags = packet["tags"].as_array().cloned().unwrap_or_default();
+            if tags.iter().any(|t| t == "DeathLink") {
+                saw_filtered = true;
+            }
+            if tags.iter().any(|t| t == "TrapLink") {
+                saw_control = true;
+            }
+        }
+        if saw_control {
+            break;
+        }
+    }
+
+    assert!(
+        saw_control,
+        "the unfiltered bounce never arrived, so this test proves nothing"
+    );
+    assert!(
+        !saw_filtered,
+        "a bounce carrying a filtered tag reached the slot that filters it"
+    );
+
+    server.shutdown().await;
+}
+
 /// The tag announcement, through the real transport rather than a `Recorder`.
 ///
 /// `no_text` is *derived* from the tags, and it is the transport, not the room,
