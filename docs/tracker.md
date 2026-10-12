@@ -124,8 +124,39 @@ Without a cache, every open tracker tab becomes steady background work on the si
 room state, which is the one thread in pahoa that must not become a bottleneck.
 
 The staleness is bounded and is exactly what `archipelago.gg` already gives, so no existing tracker
-page can tell the difference. The cache holds the *rendered* JSON, so repeat requests cost a memcpy
-rather than a serialization.
+page can tell the difference. The cache holds the *rendered* JSON as refcounted bytes, so a repeat
+request costs neither a serialization nor a copy of the body.
+
+## Memory, and why a render is gated
+
+**A render is the largest transient allocation a room makes**, and it is the one that has to be
+sized for. Measured on a 204-slot room with 121k of 133k locations checked
+(`http::tracker::tests::render_cost`, run with `--ignored`):
+
+| | per render | four concurrent |
+|---|---|---|
+| building a `serde_json::Value` first | 117 MiB | 409 MiB |
+| serialized straight from the snapshot | 4 MiB | 7.8 MiB |
+
+The left column is what OOM-killed a puna-prod room five times in two days on a 441.6 MiB limit: a
+~4 MB document was costing ~117 MiB to produce, and concurrent cold-cache requests each rendered
+their own copy and stacked. Two things changed:
+
+- **The document is serialized straight from `TrackerData`** rather than assembled into a `Value`
+  and then serialized. The `Value` version survives as `tracker()`/`static_tracker()` under
+  `#[cfg(test)]`, because it is the clearest statement of the shape this API owes the reference,
+  and `streaming_matches_the_value_rendering_byte_for_byte` holds the fast path to it **byte for
+  byte** — key order is part of the contract, so a `Value` comparison would not be enough.
+- **A render gate**, one per document, so that any number of requests arriving on an expired cache
+  produce one render and the rest wait for it. `concurrent_cold_tracker_requests_render_once`
+  pins that at eight requests to one render.
+
+Only `player_checks_done` still materializes anything, one slot's sorted location list at a time,
+because sorting needs the whole list and the reference sorts it.
+
+**Size a memory limit against `pahoa_tracker_renders_total`, not against request count.** The ratio
+between it and `pahoa_http_requests_total{route="/api/tracker"}` is the cache and the gate doing
+their work; one render per request means neither is.
 
 ## The live tracker
 

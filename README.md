@@ -411,7 +411,12 @@ arrays and timestamps being RFC 1123, both of which are artifacts of how Flask
 renders Python and both of which pahoa reproduces deliberately. They carry
 `Access-Control-Allow-Origin: *`, so a tracker page served from another origin
 can fetch a room directly. Rendered documents are cached for 60 seconds, and the
-static half for 300, matching the windows the reference memoizes with.
+static half for 300, matching the windows the reference memoizes with. A cold
+cache renders **once** however many requests are waiting on it, because a render
+is the largest transient allocation a room makes and concurrent ones used to
+stack until the container was killed. Size a room's memory limit against
+`pahoa_tracker_renders_total` rather than its request count; see
+[docs/tracker.md](docs/tracker.md).
 
 **The roster is gated behind the admin token whenever one is configured**, and
 open when none is. That covers `/api/tracker`, `/api/static_tracker` and

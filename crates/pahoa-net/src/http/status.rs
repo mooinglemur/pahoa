@@ -450,6 +450,17 @@ pub fn prometheus(live: &Status, outbound_budget_bytes: usize) -> String {
     );
     metric_line(
         &mut out,
+        "pahoa_tracker_renders_total",
+        "Tracker documents built, as against requests answered. Read against \
+         pahoa_http_requests_total{route=\"/api/tracker\"}: a render is the largest transient \
+         allocation a room makes, so this and not the request count is what a memory limit \
+         should be sized against. Many requests per render is the cache and the render gate \
+         working; one per request means neither is.",
+        "counter",
+        crate::metrics::tracker_renders(),
+    );
+    metric_line(
+        &mut out,
         "pahoa_http_malformed_total",
         "Requests that never parsed into a route, so they are counted nowhere else. A port \
          scan looks like this.",

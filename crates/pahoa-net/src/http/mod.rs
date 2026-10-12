@@ -25,6 +25,7 @@ pub use response::Response;
 pub use status::{DataStore, Options, SlotStatus, Status};
 
 use crate::actor::{ActorMsg, FilterEdit, FilterReply};
+use bytes::Bytes;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, oneshot};
@@ -50,9 +51,10 @@ struct Inner {
     /// True when no admin token is configured at all (a standalone pahoa) or
     /// when an operator asked for it explicitly.
     open_roster: bool,
-    /// Rendered tracker documents, held for their TTL.
-    tracker_cache: Mutex<Cached>,
-    static_tracker_cache: Mutex<Cached>,
+    /// Rendered tracker documents, held for their TTL, each behind its own
+    /// render gate. See [`Document`].
+    tracker: Document,
+    static_tracker: Document,
 }
 
 impl Router {
@@ -70,8 +72,8 @@ impl Router {
             outbound_budget_bytes: config.outbound_budget_bytes,
             open_roster: config.admin_token.is_none() || config.open_tracker,
             shutdown,
-            tracker_cache: Mutex::default(),
-            static_tracker_cache: Mutex::default(),
+            tracker: Document::default(),
+            static_tracker: Document::default(),
         }))
     }
 
@@ -186,16 +188,30 @@ impl Router {
     /// are plain `GET`s with no custom headers, which makes them simple
     /// requests: no preflight, and no `OPTIONS` route to write.
     async fn tracker(&self, which: Which) -> Response {
-        let (cache, ttl) = match which {
-            Which::Live => (&self.0.tracker_cache, TRACKER_TTL),
-            Which::Static => (&self.0.static_tracker_cache, STATIC_TRACKER_TTL),
+        let (doc, ttl) = match which {
+            Which::Live => (&self.0.tracker, TRACKER_TTL),
+            Which::Static => (&self.0.static_tracker, STATIC_TRACKER_TTL),
         };
 
-        if let Some(body) = cache.lock().expect("not poisoned").fresh(ttl) {
+        if let Some(body) = doc.cached.lock().expect("not poisoned").fresh(ttl) {
             return tracker_response(body);
         }
 
-        // Missed. The snapshot is `Arc` clones taken on the actor; rendering it
+        // **Missed, so take the gate before rendering anything.** See
+        // [`Document`]: concurrent renders of this document stack in memory and
+        // a handful of them is an OOM kill, so the cost of making the second
+        // caller wait for the first is paid gladly.
+        let _rendering = doc.rendering.lock().await;
+
+        // Re-checked under the gate. Whoever waited here was waiting for
+        // exactly this, and on the ordinary burst (a dozen tabs refreshing
+        // together) every one of them leaves through this line having rendered
+        // nothing.
+        if let Some(body) = doc.cached.lock().expect("not poisoned").fresh(ttl) {
+            return tracker_response(body);
+        }
+
+        // The snapshot is `Arc` clones taken on the actor; rendering it
         // (megabytes, on a large room) happens here, on this task.
         let (tx, rx) = oneshot::channel();
         if self
@@ -211,15 +227,21 @@ impl Router {
             return stopping();
         };
 
-        let document = match which {
-            Which::Live => tracker::tracker(&data),
-            Which::Static => tracker::static_tracker(&data),
-        };
-        let body: Arc<[u8]> = serde_json::to_vec(&document)
-            .unwrap_or_else(|_| b"{}".to_vec())
-            .into();
+        // Counted here and not at the route, so the number means renders rather
+        // than requests. See `metrics::record_tracker_render`.
+        crate::metrics::record_tracker_render();
 
-        cache.lock().expect("not poisoned").store(Arc::clone(&body));
+        // Serialized straight from the snapshot. Building a `Value` first cost
+        // ~117 MiB on a 204-slot room to produce ~4 MB of output; see
+        // [`Document`] and `tracker::Live`.
+        let body: Bytes = match which {
+            Which::Live => serde_json::to_vec(&tracker::Live(&data)),
+            Which::Static => serde_json::to_vec(&tracker::StaticDoc(&data)),
+        }
+        .unwrap_or_else(|_| b"{}".to_vec())
+        .into();
+
+        doc.cached.lock().expect("not poisoned").store(body.clone());
         tracker_response(body)
     }
 
@@ -541,15 +563,38 @@ enum Which {
 const TRACKER_TTL: Duration = Duration::from_secs(60);
 const STATIC_TRACKER_TTL: Duration = Duration::from_secs(300);
 
-/// A rendered document and when it was rendered.
+/// A rendered document, when it was rendered, and the gate that keeps two
+/// requests from rendering it at once.
+///
+/// **The gate is the memory bound, not an optimization.** A render holds the
+/// whole document in memory, and measured on a 204-slot room with 121k checks
+/// that is ~117 MiB (`http::tracker::tests::render_cost`). Without the gate
+/// every request arriving on an expired cache renders its own copy and they
+/// stack linearly: four at once measured 409 MiB, which on its own exceeds the
+/// 441.6 MiB a puna room is given. That is what was OOM-killing a prod room
+/// five times in two days.
+///
+/// A `tokio::sync::Mutex` and not a `std` one because it is held across the
+/// actor round trip and the render, both of which await.
 #[derive(Default)]
 struct Cached {
     at: Option<Instant>,
-    body: Option<Arc<[u8]>>,
+    body: Option<Bytes>,
+}
+
+/// One cache and its render gate.
+#[derive(Default)]
+struct Document {
+    /// Readers touch this briefly and never across an await.
+    cached: Mutex<Cached>,
+    /// Held for the whole miss path, so misses serialize.
+    rendering: tokio::sync::Mutex<()>,
 }
 
 impl Cached {
-    fn fresh(&self, ttl: Duration) -> Option<Arc<[u8]>> {
+    /// Cloning a [`Bytes`] is a refcount bump, so a hit costs nothing it does
+    /// not have to.
+    fn fresh(&self, ttl: Duration) -> Option<Bytes> {
         let at = self.at?;
         if at.elapsed() >= ttl {
             return None;
@@ -557,7 +602,7 @@ impl Cached {
         self.body.clone()
     }
 
-    fn store(&mut self, body: Arc<[u8]>) {
+    fn store(&mut self, body: Bytes) {
         self.at = Some(Instant::now());
         self.body = Some(body);
     }
@@ -565,8 +610,8 @@ impl Cached {
 
 /// Both tracker endpoints, with the header that lets a page on another origin
 /// read them.
-fn tracker_response(body: Arc<[u8]>) -> Response {
-    Response::json_bytes(200, body.to_vec()).with_header("Access-Control-Allow-Origin", "*")
+fn tracker_response(body: Bytes) -> Response {
+    Response::json_bytes(200, body).with_header("Access-Control-Allow-Origin", "*")
 }
 
 /// Match the filter routes, returning which filter is addressed.

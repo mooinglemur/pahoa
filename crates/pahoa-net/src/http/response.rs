@@ -5,6 +5,8 @@
 //! state machine for clients (curl, a kubelet probe, an orchestrator) that
 //! send one request and read one answer.
 
+use bytes::Bytes;
+
 /// A rendered answer, built before anything is written.
 ///
 /// A value rather than a series of writes, so a route can be tested by calling
@@ -16,7 +18,11 @@ pub struct Response {
     content_type: &'static str,
     /// Extra headers, in order. Rare enough not to deserve a map.
     extra: Vec<(&'static str, String)>,
-    pub body: Vec<u8>,
+    /// **Refcounted, because the tracker serves one cached document to many
+    /// requests.** As a `Vec` this was a fresh copy of the whole body per
+    /// response, cache hits included, which on a large room is megabytes of
+    /// allocation and memset to answer a request that had no work to do.
+    pub body: Bytes,
 }
 
 impl Response {
@@ -26,13 +32,13 @@ impl Response {
             reason,
             content_type: "text/plain; charset=utf-8",
             extra: Vec::new(),
-            body: Vec::new(),
+            body: Bytes::new(),
         }
     }
 
     pub fn text(status: u16, body: &str) -> Self {
         Self {
-            body: body.as_bytes().to_vec(),
+            body: Bytes::copy_from_slice(body.as_bytes()),
             ..Self::status(status, reason_for(status))
         }
     }
@@ -42,7 +48,9 @@ impl Response {
             content_type: "application/json",
             // Serializing a value we built ourselves cannot fail, but a panic
             // in a request handler is a worse answer than a 500.
-            body: serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()),
+            body: serde_json::to_vec(value)
+                .unwrap_or_else(|_| b"{}".to_vec())
+                .into(),
             ..Self::status(status, reason_for(status))
         }
     }
@@ -50,8 +58,9 @@ impl Response {
     /// JSON that is already rendered.
     ///
     /// For documents built once and served many times, where re-serializing per
-    /// request would be the expensive part.
-    pub fn json_bytes(status: u16, body: Vec<u8>) -> Self {
+    /// request would be the expensive part. Takes [`Bytes`] so that serving a
+    /// cached document is a refcount bump rather than a copy of it.
+    pub fn json_bytes(status: u16, body: Bytes) -> Self {
         Self {
             content_type: "application/json",
             body,
@@ -63,7 +72,7 @@ impl Response {
     pub fn prometheus(body: String) -> Self {
         Self {
             content_type: "text/plain; version=0.0.4; charset=utf-8",
-            body: body.into_bytes(),
+            body: Bytes::from(body),
             ..Self::status(200, "OK")
         }
     }

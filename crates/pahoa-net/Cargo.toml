@@ -36,6 +36,11 @@ sha1 = { version = "0.10", default-features = false }
 httparse = "1"
 # The load driver reads packets back to verify a resync actually happened.
 serde_json = "1"
+# The tracker documents are serialized straight from the room snapshot rather
+# than through a `Value` tree, which needs the `ser` traits directly. No
+# `derive`: every impl here is hand-written because the shapes are the
+# reference's, not Rust's.
+serde = { version = "1", default-features = false }
 
 # TLS. `default-features = false` is load-bearing: rustls 0.23 defaults to the
 # `aws_lc_rs` provider, which wants cmake and a much larger C surface. `ring` is

@@ -512,6 +512,28 @@ pub fn shard_sweeps() -> u64 {
     SHARD_SWEEPS.load(Ordering::Relaxed)
 }
 
+/// Tracker documents actually built, as against requests answered.
+///
+/// **The ratio to `pahoa_http_requests_total{route="/api/tracker"}` is the
+/// thing worth watching**, because a render is the single largest transient
+/// allocation a room makes: measured at ~4 MiB on a 204-slot room with 121k
+/// checks, and ~117 MiB before the document was serialized straight from the
+/// snapshot. A room sized against request count rather than render count is
+/// sized against the wrong number by whatever the cache hit rate is, which on
+/// a 60-second window and a tab-refreshing audience is most of it.
+///
+/// It is also what proves the render gate is working: many requests against
+/// one render is the gate doing its job, and one-to-one means it is not.
+static TRACKER_RENDERS: AtomicU64 = AtomicU64::new(0);
+
+pub fn record_tracker_render() {
+    TRACKER_RENDERS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn tracker_renders() -> u64 {
+    TRACKER_RENDERS.load(Ordering::Relaxed)
+}
+
 pub fn record_http_malformed() {
     HTTP_MALFORMED.fetch_add(1, Ordering::Relaxed);
 }
