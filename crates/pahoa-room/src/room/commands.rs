@@ -1070,10 +1070,10 @@ impl Room {
         // Mask before echoing, whether or not the password was correct: the
         // room must not learn it from a failed attempt either.
         //
-        // The `/option server_password` arm masks a command pahoa will never
-        // implement, and it is **not** dead code: masking happens before the
+        // The `/option` password arms mask commands pahoa will never
+        // implement, and are **not** dead code: masking happens before the
         // refusal below, so what a client types is echoed to the room either
-        // way. Deleting the arm because the command does not exist is exactly
+        // way. Deleting one because the command does not exist is exactly
         // backwards: an unimplemented setter is still a string someone types a
         // real password into.
         //
@@ -1090,6 +1090,11 @@ impl Room {
         } else if lower.starts_with("/option server_password") {
             let n = 4 + self.rng.randbelow(13) as usize;
             format!("!admin /option server_password {}", "*".repeat(n))
+        } else if lower.starts_with("/option password") {
+            // The reference echoes this one in clear. A fixed width hides the
+            // length as well, without a draw from the hint PRNG that the
+            // reference would not make.
+            format!("!admin /option password {}", "*".repeat(8))
         } else {
             format!("!admin {command}")
         };

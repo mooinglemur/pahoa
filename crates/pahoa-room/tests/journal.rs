@@ -223,6 +223,8 @@ fn no_spelling_of_admin_puts_a_password_anywhere() {
         "!Admin login hunter2",
         "!admin LOGIN hunter2",
         "!admin /option  server_password hunter2",
+        "!admin /option password hunter2",
+        "!admin /Option  Password hunter2",
     ] {
         let mut room = room_for(
             data.clone(),
