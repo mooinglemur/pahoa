@@ -32,6 +32,12 @@ pub fn parse(body: &[u8]) -> Result<AdminCommand, String> {
         "say" => Ok(AdminCommand::Say {
             text: text(object, "text")?,
         }),
+        // Not a `slot` on `say`: a room too old to know the field would ignore
+        // it and broadcast a player's words as the server's.
+        "chat" => Ok(AdminCommand::Chat {
+            slot: slot(object)?,
+            text: text(object, "text")?,
+        }),
         "countdown" => Ok(AdminCommand::Countdown {
             seconds: integer(object, "seconds")?,
         }),
@@ -240,6 +246,15 @@ mod tests {
                 text: "hello".into()
             }
         );
+        assert_eq!(
+            parsed(r#"{"command":"chat","slot":3,"text":"!hint Lamp"}"#).unwrap(),
+            AdminCommand::Chat {
+                slot: 3,
+                text: "!hint Lamp".into()
+            }
+        );
+        assert!(parsed(r#"{"command":"chat","text":"hello"}"#).is_err());
+        assert!(parsed(r#"{"command":"chat","slot":3}"#).is_err());
         assert_eq!(
             parsed(r#"{"command":"countdown","seconds":10}"#).unwrap(),
             AdminCommand::Countdown { seconds: 10 }

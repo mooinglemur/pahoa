@@ -18,10 +18,10 @@ Every line has a `type`, and a reader is expected to dispatch on it and ignore w
 | `goal` | a slot reached its goal | `slot`, `player`, `game` |
 | `release` | a world's remaining items were sent | `slot`, `player`, `trigger`, `items` |
 | `collect` | a slot's items were pulled in from other worlds | `slot`, `player`, `trigger`, `items` |
-| `admin` | any mutating admin-API command | `command`, `slot`, `detail` |
+| `admin` | any mutating admin-API command except `say` and `chat`, which leave a `chat` record | `command`, `slot`, `detail` |
 | `cheat` | `!getitem` conjured an item | `slot`, `item_name` |
 | `hints` | hints were granted | `granted`, `cost`, `points_before`, `points_after` |
-| `chat` | anything said in the room | `slot`, `text` |
+| `chat` | anything said in the room, by a player or by the server | `slot` (null for the server), `text` |
 | `deathlink` | a `Bounce` tagged DeathLink | `slot`, `cause`, `source`, `recipients` |
 | `traplink` | a `Bounce` tagged TrapLink | `slot`, `trap_name`, `source`, `recipients` |
 | `options` | room start, and after any option change | every option, plus `password_mode` |
@@ -50,6 +50,7 @@ writes it here.
  "trigger":"goal","items":131}
 {"type":"admin","at":1787160001.500,"command":"send_item","slot":1,
  "detail":{"item":"Archipelago Tarot","amount":3}}
+{"type":"chat","at":1787160002.750,"team":null,"slot":null,"text":"[Server]: back in five minutes"}
 {"type":"disconnected","at":1787160400.880,"team":0,"slot":1,"player":"amperketBalala",
  "tags":["AP","DeathLink"],"slot_empty":true,"reason":"peer closed"}
 {"type":"check","at":1787157141.420,"finder":1,"finder_name":"amperketBalala",
@@ -213,7 +214,12 @@ already understands.
 
 Several of the events above are worth a note on why they are shaped as they are:
 
-- **`admin` is one record for every verb, written at the dispatch point.** A bespoke record per
+- **A server announcement is a `chat` record with a null `slot` and `team`.** The null is what says
+  it was the server: `text` carries the `[Server]: ` prefix, but a player may take that as an alias.
+  It is written where the announcement is broadcast, so `say` and `!admin <plain text>` both leave
+  one, a refused `say` leaves nothing, and neither leaves an `admin` record. Histories written before
+  this hold an `admin` record with `"command":"say"` instead.
+- **`admin` is one record for every other verb, written at the dispatch point.** A bespoke record per
   handler would have been more precise and would have rotted: a new admin verb is journaled here
   because it is an admin verb, not because whoever added it remembered. It also settles an
   inconsistency: `!getitem` in chat has always been a `cheat`, while the same grant through `/send`

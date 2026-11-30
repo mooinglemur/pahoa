@@ -131,7 +131,7 @@ anyone ever reporting the bug.
 one JSON line per event: checks, cheats, hints with the point balance either
 side, chat, the DeathLink/TrapLink/RingLink conventions, goals, releases and
 collects with what caused them, connects and disconnects, tag changes, every
-mutating admin command, option changes, and the `started`/`stopped` pair that
+mutating admin command (speech is recorded as chat), option changes, and the `started`/`stopped` pair that
 divides the file into the runs that produced it. It needs `--save-dir`, and it is
 **not** in the log stream.
 
@@ -798,6 +798,7 @@ validate before sending.
 |---|---|
 | `status` | `{"command":"status"}` |
 | `say` | `{"command":"say","text":"…"}` |
+| `chat` | `{"command":"chat","slot":3,"text":"!hint Lamp"}` |
 | `countdown` | `{"command":"countdown","seconds":10}` |
 | `release` | `{"command":"release","slot":3}` |
 | `collect` | `{"command":"collect","slot":3}` |
@@ -829,6 +830,15 @@ someone who cannot is the point. `hint` is the exception with two behaviors:
 `force: true` grants the hint outright, while the default charges the slot's own
 points exactly as `!hint` would. `kick` disconnects every connection a slot has
 and is not a ban; nothing stops an immediate reconnect.
+
+**`say` speaks as the server and `chat` speaks as a slot.** `chat` is what that
+slot's own client would have sent: broadcast under its alias, run if it is a `!`
+command, and bound by every mode that binds a player. `output` holds only the
+replies the player would have seen privately, so it is empty for plain chat. (In
+a seed of fewer than ten slots `!players` answers the whole room, and `output`
+carries it too.) A locked or muted slot is refused, and so is `!admin`, whose
+session belongs to a connection. It does not make the slot read as connected or
+move `last_client_message_at`.
 
 **`hint` and `hint_location` are separate verbs, and each accepts only its own
 kind of name**, or a numeric id, which addresses its target directly. The chat

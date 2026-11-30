@@ -205,6 +205,121 @@ fn admin_passwords_are_masked_in_the_journal_as_they_are_in_chat() {
     }
 }
 
+/// Every spelling that dispatches to `!admin`, or that its mask has to see
+/// through. The reference leaks most of these.
+#[test]
+fn no_spelling_of_admin_puts_a_password_anywhere() {
+    if skip_without(FIXTURE) {
+        return;
+    }
+    let data = load(FIXTURE).unwrap();
+    let (_, name, game) = first_player(&data);
+    for line in [
+        " !admin login hunter2",
+        "!admin  login hunter2",
+        "\"!admin\" login hunter2",
+        "'!admin' login hunter2",
+        "\\!admin login hunter2",
+        "!Admin login hunter2",
+        "!admin LOGIN hunter2",
+        "!admin /option  server_password hunter2",
+    ] {
+        let mut room = room_for(
+            data.clone(),
+            RoomOptions {
+                server_password: Some("hunter2".to_string()),
+                ..Default::default()
+            },
+        );
+        let conn = join(&mut room, 1, &name, &game, 0b111);
+        // Logged in, since that is when an unrecognized line is announced.
+        room.handle(conn, say("!admin login hunter2"), &mut Recorder::default());
+
+        let mut sink = Recorder::default();
+        room.handle(conn, say(line), &mut sink);
+        let everything = format!("{:?} {:?}", sink.events, sink.journal_events);
+        assert!(!everything.contains("hunter2"), "{line:?}: {everything}");
+        assert_eq!(
+            sink.journal_events_of("chat").len(),
+            1,
+            "{line:?} should still be echoed, masked: {everything}"
+        );
+    }
+}
+
+/// An announcement is conversation, and the null slot is what says whose: an
+/// alias can be `[Server]`, and puna shows participants `chat` and not `admin`.
+#[test]
+fn a_server_announcement_is_one_chat_record_with_no_slot() {
+    if skip_without(FIXTURE) {
+        return;
+    }
+    let data = load(FIXTURE).unwrap();
+    let mut room = room_for(data, RoomOptions::default());
+    let mut sink = Recorder::default();
+    room.admin(
+        pahoa_room::AdminCommand::Say {
+            text: "back in five minutes".to_string(),
+        },
+        &mut sink,
+    );
+
+    assert_eq!(sink.journal_events.len(), 1, "{:?}", sink.journal_events);
+    let row = sink.journal_events[0].as_value();
+    assert_eq!(row["type"], "chat");
+    assert_eq!(row["text"], "[Server]: back in five minutes");
+    // Present and null, rather than absent.
+    for field in ["team", "slot"] {
+        assert_eq!(row.get(field), Some(&serde_json::Value::Null), "{row}");
+    }
+}
+
+#[test]
+fn a_refused_announcement_leaves_no_record() {
+    if skip_without(FIXTURE) {
+        return;
+    }
+    let data = load(FIXTURE).unwrap();
+    let mut room = room_for(data, RoomOptions::default());
+    for text in ["", "two\nlines"] {
+        let mut sink = Recorder::default();
+        let outcome = room.admin(
+            pahoa_room::AdminCommand::Say {
+                text: text.to_string(),
+            },
+            &mut sink,
+        );
+        assert!(!outcome.ok);
+        assert!(sink.journal_events.is_empty(), "{:?}", sink.journal_events);
+    }
+}
+
+#[test]
+fn an_announcement_made_through_admin_is_journaled_as_the_room_saw_it() {
+    if skip_without(FIXTURE) {
+        return;
+    }
+    let data = load(FIXTURE).unwrap();
+    let (slot, name, game) = first_player(&data);
+    let mut room = room_for(
+        data,
+        RoomOptions {
+            server_password: Some("hunter2".to_string()),
+            ..Default::default()
+        },
+    );
+    let conn = join(&mut room, 1, &name, &game, 0b111);
+    room.handle(conn, say("!admin login hunter2"), &mut Recorder::default());
+
+    let mut sink = Recorder::default();
+    room.handle(conn, say("!admin back soon"), &mut sink);
+    let chat = sink.journal_events_of("chat");
+    assert_eq!(chat.len(), 2, "the echo and the announcement: {chat:?}");
+    assert_eq!(chat[0].as_value()["slot"], slot);
+    assert!(chat[1].as_value()["slot"].is_null());
+    assert_eq!(chat[1].as_value()["text"], "[Server]: back soon");
+}
+
 #[test]
 fn ordinary_chat_is_journaled_verbatim() {
     if skip_without(FIXTURE) {

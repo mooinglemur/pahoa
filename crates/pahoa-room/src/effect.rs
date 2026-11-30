@@ -685,6 +685,18 @@ impl JournalEvent {
                 .clone(),
         )
     }
+
+    /// A server announcement. The null `slot` is what identifies it, since a
+    /// player's alias may be `[Server]`; puna's feed relies on it.
+    pub fn server_chat(at: f64, text: &str) -> Self {
+        Self::new(
+            "chat",
+            serde_json::json!({ "at": at, "team": null, "slot": null, "text": text })
+                .as_object()
+                .expect("json! built an object")
+                .clone(),
+        )
+    }
 }
 
 /// One location becoming checked, as the journal records it.

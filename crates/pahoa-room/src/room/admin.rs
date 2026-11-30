@@ -12,6 +12,9 @@
 //! chat handlers with a synthetic connection would produce commands that
 //! report success and change nothing.
 //!
+//! [`AdminCommand::Chat`] is the exception, since it *is* a player's line: it
+//! runs the chat handlers with a caller that names a slot instead.
+//!
 //! Where an administrator's action should read to players exactly as the chat
 //! one does, the announcement comes from the same primitive (`release_player`
 //! broadcasts its own line) so the two cannot drift.
@@ -31,6 +34,14 @@ pub const SEND_MULTIPLE_LIMIT: i64 = 100;
 pub enum AdminCommand {
     Status,
     Say {
+        text: String,
+    },
+    /// A `Say` from a slot, as one of its own clients would have sent it.
+    ///
+    /// A player speaking, not an operator acting for one: none of the admin
+    /// exemptions from the room's modes apply.
+    Chat {
+        slot: u32,
         text: String,
     },
     Countdown {
@@ -169,14 +180,15 @@ fn is_secret_option(name: &str) -> bool {
 
 /// How one admin command is recorded: verb, target slot, and its arguments.
 ///
-/// `None` for the commands that change nothing. There is exactly one, and a
-/// history full of somebody refreshing a status page is a history nobody reads.
+/// `None` for a read, since a history full of somebody refreshing a status page
+/// is a history nobody reads, and for speech, which leaves a `chat` record.
 fn journal_shape(command: &AdminCommand) -> Option<(&'static str, Option<u32>, serde_json::Value)> {
     use serde_json::json;
     Some(match command {
         // Read-only. The reply goes to the operator and nothing in the room moved.
         AdminCommand::Status => return None,
-        AdminCommand::Say { text } => ("say", None, json!({ "text": text })),
+        // Journaled as `chat` where they are broadcast, so only what was said.
+        AdminCommand::Say { .. } | AdminCommand::Chat { .. } => return None,
         AdminCommand::Countdown { seconds } => ("countdown", None, json!({ "seconds": seconds })),
         AdminCommand::Release { slot } => ("release", Some(*slot), json!({})),
         AdminCommand::Collect { slot } => ("collect", Some(*slot), json!({})),
@@ -262,6 +274,7 @@ impl Room {
         match command {
             AdminCommand::Status => AdminOutcome::lines(self.admin_status()),
             AdminCommand::Say { text } => self.admin_say(text, out),
+            AdminCommand::Chat { slot, text } => self.admin_chat(slot, &text, out),
             AdminCommand::Countdown { seconds } => self.admin_countdown(seconds, out),
             AdminCommand::Release { slot } => self.admin_release(slot, out),
             AdminCommand::Collect { slot } => self.admin_collect(slot, out),
@@ -362,6 +375,37 @@ impl Room {
 
         self.broadcast_server_chat(&text, out);
         AdminOutcome::ok(format!("Said to the room: {text}"), Vec::new())
+    }
+
+    /// `output` is the slot's private replies and nothing else: puna shows
+    /// whatever is there, so an acknowledgment would appear under every line.
+    fn admin_chat(&mut self, slot: u32, text: &str, out: &mut dyn EffectSink) -> AdminOutcome {
+        let Some(key) = self.admin_key(slot) else {
+            return Self::unknown_slot(slot);
+        };
+        if self.locked_slots.contains(&key) {
+            return AdminOutcome::refused("This slot is locked, so that was not sent.");
+        }
+        if !super::commands::is_printable(text) {
+            return AdminOutcome::refused(
+                "That message contains characters clients cannot display.",
+            );
+        }
+        // Before anything is broadcast or logged, because it may hold a password.
+        if super::commands::command_name(text).as_deref() == Some("admin") {
+            return AdminOutcome::refused("!admin is only available from a connected client.");
+        }
+        // Packet dispatch applies this to a client's `Say`. Last, so that a line
+        // refused for another reason is not counted as filtered.
+        if self.filters_from_slot(key, crate::filter::Kind::Say, &[]) {
+            return AdminOutcome::refused("This slot is muted, so that was not sent.");
+        }
+
+        AdminOutcome {
+            ok: true,
+            output: self.say_as(key, text, out),
+            affected_slots: vec![slot],
+        }
     }
 
     fn admin_countdown(&mut self, seconds: i64, out: &mut dyn EffectSink) -> AdminOutcome {

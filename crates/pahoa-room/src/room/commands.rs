@@ -20,6 +20,19 @@
 
 use super::*;
 use crate::fuzzy;
+use std::cell::RefCell;
+
+/// Who issued a `!` command, and so where its private replies go.
+#[derive(Clone, Copy)]
+pub(super) enum Caller<'a> {
+    Conn(ConnId),
+    /// A slot speaking through the admin API, with no connection. Bound by
+    /// everything a player is; only the replies differ.
+    Slot {
+        key: SlotKey,
+        replies: &'a RefCell<Vec<String>>,
+    },
+}
 
 /// How a cheated item is announced to the room.
 ///
@@ -154,91 +167,110 @@ impl Room {
             return;
         };
         let text = text.clone();
-        self.process_message(conn, &text, out);
+        self.process_message(Caller::Conn(conn), &text, out);
+    }
+
+    /// A `Say` from a slot with no connection behind it, returning the private
+    /// replies a client would have been sent, one entry per line.
+    ///
+    /// `!admin` must have been refused already: a session belongs to a
+    /// connection.
+    pub(super) fn say_as(
+        &mut self,
+        key: SlotKey,
+        text: &str,
+        out: &mut dyn EffectSink,
+    ) -> Vec<String> {
+        let replies = RefCell::default();
+        let caller = Caller::Slot {
+            key,
+            replies: &replies,
+        };
+        self.process_message(caller, text, out);
+        replies.into_inner()
     }
 
     /// `ClientMessageProcessor.__call__`: broadcast, then dispatch.
-    fn process_message(&mut self, conn: ConnId, raw: &str, out: &mut dyn EffectSink) {
-        let Some(client) = self.clients.get(&conn) else {
+    fn process_message(&mut self, caller: Caller<'_>, raw: &str, out: &mut dyn EffectSink) {
+        let Some(key) = self.slot_of(caller) else {
             return;
         };
-        let key = (client.team, client.slot);
 
-        // `!admin` is echoed by its own handler, with the password masked.
-        if !raw.starts_with("!admin") {
+        let name = command_name(raw);
+
+        // `!admin` is echoed by its own handler, with the password masked. The
+        // reference tests only the prefix, so there ` !admin login pw` and
+        // `"!admin" login pw` are broadcast in clear and then dispatched.
+        if !raw.starts_with("!admin") && name.as_deref() != Some("admin") {
             self.broadcast_chat(key, raw, raw, out);
         }
 
-        if raw.is_empty() {
-            return;
-        }
-        // Only the *first* word decides whether this is a command, and it is
-        // taken from the shell-split form even for raw commands.
-        let Some(first) = shell_split(raw).into_iter().next() else {
-            return;
-        };
-        let Some(name) = first.strip_prefix('!') else {
+        let Some(name) = name else {
             // Plain chat. The reference's `default` for a client is a no-op:
             // the line was already broadcast above.
             return;
         };
-        let name = name.to_lowercase();
 
         if takes_raw_argument(&name) {
-            // Everything after the first whitespace run, verbatim.
-            let argument = raw.split_once(char::is_whitespace).map(|(_, rest)| rest);
-            self.run_raw_command(conn, &name, argument.unwrap_or(""), out);
+            // `raw.split(maxsplit=1)[1]`: leading whitespace is dropped on both
+            // sides of the command word, and the rest is verbatim. `cmd_admin`
+            // masks by prefix, so a stray space here would defeat it.
+            let argument = raw
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, rest)| rest.trim_start());
+            self.run_raw_command(caller, &name, argument, out);
         } else {
             let words: Vec<String> = shell_split(raw).into_iter().skip(1).collect();
-            self.run_word_command(conn, &name, &words, out);
+            self.run_word_command(caller, &name, &words, out);
         }
     }
 
     fn run_word_command(
         &mut self,
-        conn: ConnId,
+        caller: Caller<'_>,
         name: &str,
         args: &[String],
         out: &mut dyn EffectSink,
     ) {
         let first = args.first().map(String::as_str).unwrap_or("");
         match name {
-            "help" => self.cmd_help(conn, out),
-            "license" => self.cmd_license(conn, out),
-            "options" => self.cmd_options(conn, out),
-            "players" => self.cmd_players(conn, out),
-            "status" => self.cmd_status(conn, first, out),
-            "release" => self.cmd_release(conn, out),
-            "collect" => self.cmd_collect(conn, out),
-            "countdown" => self.cmd_countdown(conn, first, out),
-            "remaining" => self.cmd_remaining(conn, out),
-            _ => self.unknown_command(conn, name, out),
+            "help" => self.cmd_help(caller, out),
+            "license" => self.cmd_license(caller, out),
+            "options" => self.cmd_options(caller, out),
+            "players" => self.cmd_players(caller, out),
+            "status" => self.cmd_status(caller, first, out),
+            "release" => self.cmd_release(caller, out),
+            "collect" => self.cmd_collect(caller, out),
+            "countdown" => self.cmd_countdown(caller, first, out),
+            "remaining" => self.cmd_remaining(caller, out),
+            _ => self.unknown_command(caller, name, out),
         }
     }
 
     fn run_raw_command(
         &mut self,
-        conn: ConnId,
+        caller: Caller<'_>,
         name: &str,
         argument: &str,
         out: &mut dyn EffectSink,
     ) {
         match name {
-            "admin" => self.cmd_admin(conn, argument, out),
-            "missing" => self.cmd_location_list(conn, argument, true, out),
-            "checked" => self.cmd_location_list(conn, argument, false, out),
-            "alias" => self.cmd_alias(conn, argument, out),
-            "getitem" => self.cmd_getitem(conn, argument, out),
-            "hint" => self.cmd_hint(conn, argument, false, out),
-            "hint_location" => self.cmd_hint(conn, argument, true, out),
-            _ => self.unknown_command(conn, name, out),
+            "admin" => self.cmd_admin(caller, argument, out),
+            "missing" => self.cmd_location_list(caller, argument, true, out),
+            "checked" => self.cmd_location_list(caller, argument, false, out),
+            "alias" => self.cmd_alias(caller, argument, out),
+            "getitem" => self.cmd_getitem(caller, argument, out),
+            "hint" => self.cmd_hint(caller, argument, false, out),
+            "hint_location" => self.cmd_hint(caller, argument, true, out),
+            _ => self.unknown_command(caller, name, out),
         }
     }
 
-    fn unknown_command(&self, conn: ConnId, name: &str, out: &mut dyn EffectSink) {
+    fn unknown_command(&self, caller: Caller<'_>, name: &str, out: &mut dyn EffectSink) {
         let known: Vec<&str> = HELP.iter().map(|(c, _, _)| *c).collect();
         self.notify(
-            conn,
+            caller,
             format!(
                 "Could not find command {name}. Known commands: {}",
                 known.join(", ")
@@ -256,31 +288,30 @@ impl Room {
     /// `notify_client_multiple` has no logging line). It reads as an oversight
     /// and is not one: `!missing` on a fresh slot answers with hundreds of
     /// lines, and an operator watching a room does not want each of them.
-    pub(super) fn notify(&self, conn: ConnId, text: String, out: &mut dyn EffectSink) {
-        if let Some(client) = self.clients.get(&conn)
-            && client.auth
-            && !client.no_text
+    pub(super) fn notify(&self, caller: Caller<'_>, text: String, out: &mut dyn EffectSink) {
+        if self.hears_replies(caller)
+            && let Some(key) = self.slot_of(caller)
         {
             tracing::info!(
-                slot = client.slot,
-                team = client.team,
-                player = %self.slot_alias((client.team, client.slot)),
+                slot = key.1,
+                team = key.0,
+                player = %self.slot_alias(key),
                 %text,
                 "notice"
             );
         }
-        self.notify_multiple(conn, vec![text], out);
+        self.notify_multiple(caller, vec![text], out);
     }
 
     /// `notify_client_multiple`: several lines in one batch, so a long listing
     /// is one frame rather than hundreds.
     pub(super) fn notify_multiple(
         &self,
-        conn: ConnId,
+        caller: Caller<'_>,
         texts: Vec<String>,
         out: &mut dyn EffectSink,
     ) {
-        self.notify_typed(conn, texts, PrintJsonType::CommandResult, out);
+        self.notify_typed(caller, texts, PrintJsonType::CommandResult, out);
     }
 
     /// As [`Room::notify_multiple`], for the `/` command set.
@@ -301,22 +332,39 @@ impl Room {
     /// already on the record either way: `cmd_admin` masks and broadcasts the
     /// command before running it, and that broadcast is logged as chat.
     pub(super) fn notify_admin(&self, conn: ConnId, texts: Vec<String>, out: &mut dyn EffectSink) {
-        self.notify_typed(conn, texts, PrintJsonType::AdminCommandResult, out);
+        let caller = Caller::Conn(conn);
+        self.notify_typed(caller, texts, PrintJsonType::AdminCommandResult, out);
+    }
+
+    fn hears_replies(&self, caller: Caller<'_>) -> bool {
+        match caller {
+            Caller::Conn(conn) => self
+                .clients
+                .get(&conn)
+                .is_some_and(|c| c.auth && !c.no_text),
+            Caller::Slot { .. } => true,
+        }
     }
 
     fn notify_typed(
         &self,
-        conn: ConnId,
+        caller: Caller<'_>,
         texts: Vec<String>,
         print_type: PrintJsonType,
         out: &mut dyn EffectSink,
     ) {
-        let Some(client) = self.clients.get(&conn) else {
-            return;
-        };
-        if !client.auth || client.no_text || texts.is_empty() {
+        if !self.hears_replies(caller) || texts.is_empty() {
             return;
         }
+        let conn = match caller {
+            Caller::Conn(conn) => conn,
+            Caller::Slot { replies, .. } => {
+                replies
+                    .borrow_mut()
+                    .extend(texts.iter().flat_map(|t| t.lines()).map(str::to_string));
+                return;
+            }
+        };
         let msgs: Vec<ServerPacket> = texts
             .into_iter()
             .map(|text| {
@@ -379,10 +427,12 @@ impl Room {
     /// client may render either.
     pub(crate) fn broadcast_server_chat(&self, text: &str, out: &mut dyn EffectSink) {
         tracing::info!(%text, "server announcement");
+        let line = format!("[Server]: {text}");
+        out.journal_event(crate::effect::JournalEvent::server_chat(self.clock, &line));
         out.broadcast(
             Recipients::AllText,
             &[ServerPacket::PrintJSON(PrintJson {
-                data: vec![JsonMessagePart::text(format!("[Server]: {text}"))],
+                data: vec![JsonMessagePart::text(line)],
                 print_type: Some(PrintJsonType::ServerChat),
                 message: Some(text.to_string()),
                 ..Default::default()
@@ -405,16 +455,16 @@ impl Room {
 
     // --- informational ---------------------------------------------------
 
-    fn cmd_help(&self, conn: ConnId, out: &mut dyn EffectSink) {
+    fn cmd_help(&self, caller: Caller<'_>, out: &mut dyn EffectSink) {
         let mut s = String::new();
         for (command, args, doc) in HELP {
             s.push_str(&format!("!{command} {args}\n    {doc}\n"));
         }
-        self.notify(conn, s, out);
+        self.notify(caller, s, out);
     }
 
-    fn cmd_license(&self, conn: ConnId, out: &mut dyn EffectSink) {
-        self.notify(conn, LICENSE.to_string(), out);
+    fn cmd_license(&self, caller: Caller<'_>, out: &mut dyn EffectSink) {
+        self.notify(caller, LICENSE.to_string(), out);
     }
 
     /// The reference masks the server password with 4-16 random asterisks so
@@ -422,7 +472,7 @@ impl Room {
     /// count comes from the room's PRNG rather than a fresh one, which means
     /// it is reproducible for a seed: the point is only that it is not the
     /// real length.
-    fn cmd_options(&mut self, conn: ConnId, out: &mut dyn EffectSink) {
+    fn cmd_options(&mut self, caller: Caller<'_>, out: &mut dyn EffectSink) {
         let masked = {
             let n = 4 + self.rng.randbelow(13) as usize;
             "*".repeat(n)
@@ -450,19 +500,23 @@ impl Room {
             format!("Option item_cheat is set to {}", py_bool(o.item_cheat)),
             format!("Option compatibility is set to {}", o.compatibility),
         ];
-        self.notify_multiple(conn, texts, out);
+        self.notify_multiple(caller, texts, out);
     }
 
     /// `get_players_string` (`MultiServer.py:1855-1873`).
     ///
     /// Broadcast to the room when the seed is small enough for that to be
     /// polite, private otherwise: the reference's own concession to scale.
-    fn cmd_players(&self, conn: ConnId, out: &mut dyn EffectSink) {
+    fn cmd_players(&self, caller: Caller<'_>, out: &mut dyn EffectSink) {
         let text = self.players_string();
         if self.data.slot_info.len() < 10 {
+            // Nothing to receive the broadcast on, so it is a reply as well.
+            if matches!(caller, Caller::Slot { .. }) {
+                self.notify_multiple(caller, vec![text.clone()], out);
+            }
             self.broadcast_result(text, out);
         } else {
-            self.notify(conn, text, out);
+            self.notify(caller, text, out);
         }
     }
 
@@ -509,12 +563,10 @@ impl Room {
     }
 
     /// `get_status_string` (`MultiServer.py:1876-1891`).
-    fn cmd_status(&self, conn: ConnId, tag: &str, out: &mut dyn EffectSink) {
+    fn cmd_status(&self, caller: Caller<'_>, tag: &str, out: &mut dyn EffectSink) {
         let team = self
-            .clients
-            .get(&conn)
-            .map(|c| c.team)
-            .unwrap_or(pahoa_multidata::ONLY_TEAM);
+            .slot_of(caller)
+            .map_or(pahoa_multidata::ONLY_TEAM, |key| key.0);
         let mut text = format!("Player Status on team {team}:");
         for slot in self.data.slot_info.keys() {
             let key = (team, *slot);
@@ -549,21 +601,20 @@ impl Room {
                 self.data.locations.count_for(*slot),
             ));
         }
-        self.notify(conn, text, out);
+        self.notify(caller, text, out);
     }
 
     /// `!missing` and `!checked`, which differ only in which list they walk.
     fn cmd_location_list(
         &self,
-        conn: ConnId,
+        caller: Caller<'_>,
         filter: &str,
         missing: bool,
         out: &mut dyn EffectSink,
     ) {
-        let Some(client) = self.clients.get(&conn) else {
+        let Some(key) = self.slot_of(caller) else {
             return;
         };
-        let key = (client.team, client.slot);
         let (label, noun) = if missing {
             ("Missing", "missing")
         } else {
@@ -576,7 +627,7 @@ impl Room {
             self.checked_locations(key)
         };
         if locations.is_empty() {
-            self.notify(conn, format!("No {noun} location checks found."), out);
+            self.notify(caller, format!("No {noun} location checks found."), out);
             return;
         }
 
@@ -624,7 +675,7 @@ impl Room {
                 if missing { "missing" } else { "checked" }
             ));
         }
-        self.notify_multiple(conn, texts, out);
+        self.notify_multiple(caller, texts, out);
     }
 
     // --- release, collect, countdown, remaining ---------------------------
@@ -639,8 +690,8 @@ impl Room {
     // inconsistency in the reference because it is one, and copying it is the
     // point.
 
-    fn cmd_release(&mut self, conn: ConnId, out: &mut dyn EffectSink) {
-        let Some(key) = self.slot_of(conn) else {
+    fn cmd_release(&mut self, caller: Caller<'_>, out: &mut dyn EffectSink) {
+        let Some(key) = self.slot_of(caller) else {
             return;
         };
         // An administrator's one-off grant beats the mode entirely.
@@ -651,7 +702,7 @@ impl Room {
         }
         if self.options.release_mode == Permission::Disabled {
             self.notify(
-                conn,
+                caller,
                 "Sorry, client item releasing has been disabled on this server. \
                  You can ask the server admin for a /release"
                     .to_string(),
@@ -665,7 +716,7 @@ impl Room {
             out.mark_dirty();
         } else {
             self.notify(
-                conn,
+                caller,
                 "Sorry, client item releasing requires you to have beaten the game on this \
                  server. You can ask the server admin for a /release"
                     .to_string(),
@@ -674,8 +725,8 @@ impl Room {
         }
     }
 
-    fn cmd_collect(&mut self, conn: ConnId, out: &mut dyn EffectSink) {
-        let Some(key) = self.slot_of(conn) else {
+    fn cmd_collect(&mut self, caller: Caller<'_>, out: &mut dyn EffectSink) {
+        let Some(key) = self.slot_of(caller) else {
             return;
         };
         if self.options.collect_mode.allows_manual() {
@@ -685,7 +736,7 @@ impl Room {
         }
         if self.options.collect_mode == Permission::Disabled {
             self.notify(
-                conn,
+                caller,
                 "Sorry, client collecting has been disabled on this server. You can ask the \
                  server admin for a /collect"
                     .to_string(),
@@ -698,7 +749,7 @@ impl Room {
             out.mark_dirty();
         } else {
             self.notify(
-                conn,
+                caller,
                 "Sorry, client collecting requires you to have beaten the game on this server. \
                  You can ask the server admin for a /collect"
                     .to_string(),
@@ -711,7 +762,7 @@ impl Room {
     ///
     /// The time comes from `start_time` plus however far the transport says the
     /// room has got; tests drive it directly.
-    fn cmd_countdown(&mut self, conn: ConnId, seconds: &str, out: &mut dyn EffectSink) {
+    fn cmd_countdown(&mut self, caller: Caller<'_>, seconds: &str, out: &mut dyn EffectSink) {
         let disabled = self.options.countdown_mode == Permission::Disabled
             // `auto` turns itself off once the room is too big for a countdown
             // to mean anything (`MultiServer.py:1552-1553`).
@@ -719,7 +770,7 @@ impl Room {
                 && self.data.slot_info.len() >= 30);
         if disabled {
             self.notify(
-                conn,
+                caller,
                 "Sorry, client countdowns have been disabled on this server. You can ask the \
                  server admin for a /countdown"
                     .to_string(),
@@ -735,7 +786,11 @@ impl Room {
             // The reference raises here, and its handler prints the resulting
             // Python traceback to the client. A plain refusal instead: a
             // traceback is an information leak and tells the player nothing.
-            self.notify(conn, format!("{timer} is invalid. Maximum is 1 hour."), out);
+            self.notify(
+                caller,
+                format!("{timer} is invalid. Maximum is 1 hour."),
+                out,
+            );
             return;
         }
 
@@ -743,14 +798,14 @@ impl Room {
         self.start_countdown(timer, now, out);
     }
 
-    fn cmd_remaining(&mut self, conn: ConnId, out: &mut dyn EffectSink) {
-        let Some(key) = self.slot_of(conn) else {
+    fn cmd_remaining(&mut self, caller: Caller<'_>, out: &mut dyn EffectSink) {
+        let Some(key) = self.slot_of(caller) else {
             return;
         };
         match self.options.remaining_mode {
-            Permission::Enabled => self.report_remaining(conn, key, out),
+            Permission::Enabled => self.report_remaining(caller, key, out),
             Permission::Disabled => self.notify(
-                conn,
+                caller,
                 "Sorry, !remaining has been disabled on this server.".to_string(),
                 out,
             ),
@@ -758,10 +813,10 @@ impl Room {
             // auto-enabled too.
             _ => {
                 if self.status(key) == ClientStatus::Goal {
-                    self.report_remaining(conn, key, out);
+                    self.report_remaining(caller, key, out);
                 } else {
                     self.notify(
-                        conn,
+                        caller,
                         "Sorry, !remaining requires you to have beaten the game on this server"
                             .to_string(),
                         out,
@@ -773,7 +828,7 @@ impl Room {
 
     /// What is still sitting in this slot's world, by item name only: no
     /// location and no recipient, so it spoils the inventory and nothing else.
-    fn report_remaining(&self, conn: ConnId, key: SlotKey, out: &mut dyn EffectSink) {
+    fn report_remaining(&self, caller: Caller<'_>, key: SlotKey, out: &mut dyn EffectSink) {
         let checked = self.location_checks.get(&key);
         // Sorted by `(receiving player, item id)`, matching
         // `_LocationStore.get_remaining`. The order is a mild spoiler in
@@ -789,7 +844,7 @@ impl Room {
         rest.sort_unstable();
 
         if rest.is_empty() {
-            self.notify(conn, "No remaining items found.".to_string(), out);
+            self.notify(caller, "No remaining items found.".to_string(), out);
             return;
         }
         let names: Vec<String> = rest
@@ -802,20 +857,26 @@ impl Room {
                     .unwrap_or_else(|| format!("Unknown item (ID:{item})"))
             })
             .collect();
-        self.notify(conn, format!("Remaining items: {}", names.join(", ")), out);
+        self.notify(
+            caller,
+            format!("Remaining items: {}", names.join(", ")),
+            out,
+        );
     }
 
-    fn slot_of(&self, conn: ConnId) -> Option<SlotKey> {
-        self.clients.get(&conn).map(|c| (c.team, c.slot))
+    fn slot_of(&self, caller: Caller<'_>) -> Option<SlotKey> {
+        match caller {
+            Caller::Conn(conn) => self.clients.get(&conn).map(|c| (c.team, c.slot)),
+            Caller::Slot { key, .. } => Some(key),
+        }
     }
 
     // --- alias -----------------------------------------------------------
 
-    fn cmd_alias(&mut self, conn: ConnId, name: &str, out: &mut dyn EffectSink) {
-        let Some(client) = self.clients.get(&conn) else {
+    fn cmd_alias(&mut self, caller: Caller<'_>, name: &str, out: &mut dyn EffectSink) {
+        let Some(key) = self.slot_of(caller) else {
             return;
         };
-        let key = (client.team, client.slot);
 
         // Python takes the first 16 *characters* and then strips, so a name
         // padded with spaces can end up shorter than 16.
@@ -824,9 +885,9 @@ impl Room {
 
         if !trimmed.is_empty() {
             self.name_aliases.insert(key, trimmed.clone());
-            self.notify(conn, format!("Hello, {trimmed}"), out);
+            self.notify(caller, format!("Hello, {trimmed}"), out);
         } else if self.name_aliases.remove(&key).is_some() {
-            self.notify(conn, "Removed Alias".to_string(), out);
+            self.notify(caller, "Removed Alias".to_string(), out);
         } else {
             // No alias to remove: the reference returns False and says nothing.
             return;
@@ -845,22 +906,21 @@ impl Room {
 
     // --- cheats ----------------------------------------------------------
 
-    fn cmd_getitem(&mut self, conn: ConnId, item_name: &str, out: &mut dyn EffectSink) {
+    fn cmd_getitem(&mut self, caller: Caller<'_>, item_name: &str, out: &mut dyn EffectSink) {
         if !self.options.item_cheat {
-            self.notify(conn, "Cheating is disabled.".to_string(), out);
+            self.notify(caller, "Cheating is disabled.".to_string(), out);
             return;
         }
-        let Some(client) = self.clients.get(&conn) else {
+        let Some(key) = self.slot_of(caller) else {
             return;
         };
-        let key = (client.team, client.slot);
 
         match self.grant_item(key, item_name, out) {
             Ok(_) => out.mark_dirty(),
             // A fuzzy match that found nothing at all says nothing, matching the
             // reference; one that found something too different explains itself.
             Err(message) if message.is_empty() => {}
-            Err(message) => self.notify(conn, message, out),
+            Err(message) => self.notify(caller, message, out),
         }
     }
 
@@ -998,11 +1058,14 @@ impl Room {
     /// run. Then the room-level refusal when no server password is configured.
     /// Then login state, and only then dispatch into the `/` command set,
     /// which is [`Room::server_command`].
-    fn cmd_admin(&mut self, conn: ConnId, command: &str, out: &mut dyn EffectSink) {
-        let Some(client) = self.clients.get(&conn) else {
+    fn cmd_admin(&mut self, caller: Caller<'_>, command: &str, out: &mut dyn EffectSink) {
+        // `Room::admin_chat` refuses `!admin` before it gets this far.
+        let Caller::Conn(conn) = caller else {
             return;
         };
-        let key = (client.team, client.slot);
+        let Some(key) = self.slot_of(caller) else {
+            return;
+        };
 
         // Mask before echoing, whether or not the password was correct: the
         // room must not learn it from a failed attempt either.
@@ -1013,7 +1076,14 @@ impl Room {
         // way. Deleting the arm because the command does not exist is exactly
         // backwards: an unimplemented setter is still a string someone types a
         // real password into.
-        let lower = command.to_lowercase();
+        //
+        // Matched on words, since that is how `server_command` will read it and
+        // a doubled space must not decide whether a password is masked.
+        let lower = command
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         let masked = if lower.starts_with("login") {
             let n = 4 + self.rng.randbelow(13) as usize;
             format!("!admin login {}", "*".repeat(n))
@@ -1027,7 +1097,7 @@ impl Room {
 
         let Some(server_password) = self.options.server_password.clone() else {
             self.notify(
-                conn,
+                caller,
                 "Sorry, Remote administration is disabled".to_string(),
                 out,
             );
@@ -1046,11 +1116,15 @@ impl Room {
             } else {
                 vec!["Usage: !admin login [password]".to_string()]
             };
-            self.notify_multiple(conn, usage, out);
+            self.notify_multiple(caller, usage, out);
             return;
         }
 
-        if let Some(supplied) = command.strip_prefix("login ") {
+        // Any case, as the mask above matches it: `Login pw` from a logged-in
+        // administrator would otherwise be announced to the room as plain text.
+        if let Some((word, supplied)) = command.split_once(' ')
+            && word.eq_ignore_ascii_case("login")
+        {
             // Constant-time, like every other password comparison here. The
             // reference compares the whole `f"login {password}"` string, which
             // is the same test; splitting the prefix off first is what lets the
@@ -1064,7 +1138,7 @@ impl Room {
                     && previous != conn
                 {
                     self.notify(
-                        previous,
+                        Caller::Conn(previous),
                         "Another client has logged in for remote administration; \
                          your session has ended."
                             .to_string(),
@@ -1072,19 +1146,19 @@ impl Room {
                     );
                 }
                 self.notify(
-                    conn,
+                    caller,
                     "Login successful. You can now issue server side commands.".to_string(),
                     out,
                 );
             } else {
-                self.notify(conn, "Password incorrect.".to_string(), out);
+                self.notify(caller, "Password incorrect.".to_string(), out);
             }
             return;
         }
 
         if !authenticated {
             self.notify(
-                conn,
+                caller,
                 "You must first login using !admin login [password]".to_string(),
                 out,
             );
@@ -1094,7 +1168,7 @@ impl Room {
         if command == "logout" {
             self.admin_conn = None;
             self.notify(
-                conn,
+                caller,
                 "Logout successful. You can no longer issue server side commands.".to_string(),
                 out,
             );
@@ -1110,16 +1184,15 @@ impl Room {
     /// `!hint_location`.
     fn cmd_hint(
         &mut self,
-        conn: ConnId,
+        caller: Caller<'_>,
         input: &str,
         for_location: bool,
         out: &mut dyn EffectSink,
     ) {
-        let Some(client) = self.clients.get(&conn) else {
+        let Some(key) = self.slot_of(caller) else {
             return;
         };
-        let (team, slot) = (client.team, client.slot);
-        let key = (team, slot);
+        let slot = key.1;
         let points_available = self.slot_points(key);
         let cost = self
             .options
@@ -1128,9 +1201,9 @@ impl Room {
         // Bare `!hint` re-shows what you already know and quotes the price.
         if input.is_empty() {
             let owned: Vec<Hint> = self.hints.get(key).to_vec();
-            self.notify_hints(team, owned, false, false, Some(&[slot]), out);
+            self.show_hints(Some(caller), key, owned, Some(&[slot]), out);
             self.notify(
-                conn,
+                caller,
                 format!("A hint costs {cost} points. You have {points_available} points."),
                 out,
             );
@@ -1140,7 +1213,7 @@ impl Room {
         let game = self.slot_game(slot);
         let Some(names) = self.datapackage.get(&game) else {
             self.notify(
-                conn,
+                caller,
                 "Can't look up item/location for unknown game. Hint for ID instead.".to_string(),
                 out,
             );
@@ -1154,7 +1227,7 @@ impl Room {
             // blacklist will never contain, so it falls through to a lookup
             // that finds nothing.
             let Ok(id) = input.parse::<i64>() else {
-                self.notify(conn, format!("{input} is not a usable id."), out);
+                self.notify(caller, format!("{input} is not a usable id."), out);
                 return;
             };
             let name = if for_location {
@@ -1164,7 +1237,7 @@ impl Room {
             };
             if !names.is_hintable(&name) {
                 self.notify(
-                    conn,
+                    caller,
                     format!("Sorry, \"{name}\" is marked as non-hintable."),
                     out,
                 );
@@ -1179,7 +1252,7 @@ impl Room {
             };
             let Some(matched) = fuzzy::intended(input, &pool) else {
                 self.notify(
-                    conn,
+                    caller,
                     "Can't look up item/location for unknown game. Hint for ID instead."
                         .to_string(),
                     out,
@@ -1189,13 +1262,13 @@ impl Room {
             let name = match &matched {
                 fuzzy::Match::Accepted { name, .. } => name.clone(),
                 fuzzy::Match::Rejected { message, .. } => {
-                    self.notify(conn, message.clone(), out);
+                    self.notify(caller, message.clone(), out);
                     return;
                 }
             };
             if !names.is_hintable(&name) {
                 self.notify(
-                    conn,
+                    caller,
                     format!("Sorry, \"{name}\" is marked as non-hintable."),
                     out,
                 );
@@ -1218,21 +1291,21 @@ impl Room {
                      need at least {cost}."
                 )
             };
-            self.notify(conn, text, out);
+            self.notify(caller, text, out);
             return;
         }
 
-        self.pay_for_hints(Some(conn), key, candidates, points_available, cost, out);
+        self.pay_for_hints(Some(caller), key, candidates, points_available, cost, out);
     }
 
     /// Split candidates into already-known and new, charge for the new ones,
     /// and announce whatever the player ended up with.
-    /// `conn` is `None` for an administrator's hint: the economy applies exactly
+    /// `caller` is `None` for an administrator's hint: the economy applies exactly
     /// as it would to the player, but there is no caller to explain it to. The
     /// count of hints actually granted comes back for the admin API's response.
     pub(super) fn pay_for_hints(
         &mut self,
-        conn: Option<ConnId>,
+        caller: Option<Caller<'_>>,
         key: SlotKey,
         candidates: Vec<Hint>,
         points_available: i64,
@@ -1246,10 +1319,10 @@ impl Room {
 
         if fresh.is_empty() {
             if !known.is_empty() {
-                self.notify_hints(team, known, false, false, None, out);
-                if let Some(conn) = conn {
+                self.show_hints(caller, key, known, None, out);
+                if let Some(caller) = caller {
                     self.notify(
-                        conn,
+                        caller,
                         "Hint was previously used, no points deducted.".to_string(),
                         out,
                     );
@@ -1324,7 +1397,7 @@ impl Room {
         // The follow-up message turns on whether the player got *anything*,
         // not on whether they paid (`MultiServer.py:1792-1804`).
         let got_something = !announce.is_empty();
-        self.notify_hints(team, announce, false, false, None, out);
+        self.show_hints(caller, key, announce, None, out);
 
         if !remaining.is_empty() {
             let now = self.slot_points(key);
@@ -1345,12 +1418,71 @@ impl Room {
                      {cost}."
                 )
             };
-            if let Some(conn) = conn {
-                self.notify(conn, text, out);
+            if let Some(caller) = caller {
+                self.notify(caller, text, out);
             }
         }
         out.mark_dirty();
         granted_count
+    }
+
+    /// [`Room::notify_hints`] for a hint somebody asked for.
+    ///
+    /// Delivery goes to the slot's connections, which a [`Caller::Slot`] is not
+    /// one of, so it is given the same lines as text, in the same order.
+    fn show_hints(
+        &mut self,
+        caller: Option<Caller<'_>>,
+        key: SlotKey,
+        hints: Vec<Hint>,
+        recipients: Option<&[u32]>,
+        out: &mut dyn EffectSink,
+    ) {
+        let (team, slot) = key;
+        if let Some(caller @ Caller::Slot { .. }) = caller {
+            let mut shown: Vec<&Hint> = hints
+                .iter()
+                .filter(|h| {
+                    h.finding_player == slot || self.slot_set(h.receiving_player).contains(&slot)
+                })
+                .collect();
+            shown.sort_by_key(|h| (h.finding_player != slot, !h.found));
+            let lines = shown.iter().map(|h| self.hint_text(team, h)).collect();
+            self.notify_multiple(caller, lines, out);
+        }
+        self.notify_hints(team, hints, false, false, recipients, out);
+    }
+
+    /// A hint as a client would render it, names and all.
+    fn hint_text(&self, team: u32, hint: &Hint) -> String {
+        let ServerPacket::PrintJSON(message) = Self::hint_message(hint) else {
+            return String::new();
+        };
+        message
+            .data
+            .into_iter()
+            .map(|part| {
+                let text = part.text.unwrap_or_default();
+                let names = part
+                    .player
+                    .and_then(|owner| self.datapackage.get(&self.slot_game(owner)));
+                match part.part_type.as_deref() {
+                    Some("player_id") => text
+                        .parse()
+                        .map(|slot| self.slot_alias((team, slot)))
+                        .unwrap_or(text),
+                    Some("item_id") => match (text.parse(), names) {
+                        (Ok(id), Some(names)) => names.item_name(id),
+                        _ => format!("Unknown item (ID:{text})"),
+                    },
+                    Some("location_id") => match (text.parse(), names) {
+                        (Ok(id), Some(names)) => names.location_name(id),
+                        _ => format!("Unknown location (ID:{text})"),
+                    },
+                    _ => text,
+                }
+            })
+            .collect()
     }
 
     pub(super) fn collect_hints_by_id(
@@ -1452,6 +1584,15 @@ fn sphere_of(data: &MultiData, player: u32, location: i64) -> usize {
 pub(super) fn is_printable(s: &str) -> bool {
     s.chars()
         .all(|c| !c.is_control() && (c == ' ' || !c.is_whitespace()))
+}
+
+/// The `!` command a line dispatches to, or `None` for plain chat.
+///
+/// Only the *first* word decides, and it is taken from the shell-split form
+/// even for commands whose argument is raw.
+pub(super) fn command_name(raw: &str) -> Option<String> {
+    let first = shell_split(raw).into_iter().next()?;
+    Some(first.strip_prefix('!')?.to_lowercase())
 }
 
 /// `shlex.split(raw, comments=False)`, with Python's own fallback.

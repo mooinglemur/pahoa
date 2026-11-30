@@ -585,6 +585,49 @@ async fn command(addr: SocketAddr, body: &str) -> serde_json::Value {
     serde_json::from_str(&split(&response).1).expect("valid JSON")
 }
 
+/// The slot's mute holds over HTTP and is counted with the rest. Slot 1, since
+/// the counters are process-wide and another test owns slot 2's `say` row.
+#[tokio::test]
+async fn a_slot_speaks_over_http_unless_it_is_muted() {
+    let server = start_with_admin().await;
+    let addr = server.local_addr;
+
+    let said = command(addr, r#"{"command":"chat","slot":1,"text":"hello"}"#).await;
+    assert_eq!(said["ok"], true, "{said}");
+    assert_eq!(said["output"], serde_json::json!([]));
+
+    // Under ten slots this answers the room, which the caller cannot hear.
+    let players = command(addr, r#"{"command":"chat","slot":1,"text":"!players"}"#).await;
+    assert!(
+        players["output"][0]
+            .as_str()
+            .is_some_and(|l| l.starts_with("0 players of 2 connected")),
+        "{players}"
+    );
+
+    let muted = || async {
+        let (_, body) = split(&authed(addr, "GET", "/admin/v1/metrics", TOKEN).await);
+        series(
+            &body,
+            &format!(r#"pahoa_filtered_total{{{TROY},direction="from_slot",kind="say"}}"#),
+        )
+        .unwrap_or(0)
+    };
+    let before = muted().await;
+    filter_call(
+        addr,
+        "PUT",
+        "/admin/v1/slots/1/filter",
+        r#"[{"direction":"from_slot","kind":"say"}]"#,
+    )
+    .await;
+    let refused = command(addr, r#"{"command":"chat","slot":1,"text":"hello"}"#).await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(muted().await, before + 1);
+
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_typed_command_runs_against_the_room() {
     let server = start_with_admin().await;
