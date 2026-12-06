@@ -183,12 +183,12 @@ and buy nothing.
 The first event is a banner naming the build, the invocation and the machine:
 
 ```
-Pahoa-0.2.1-8073194+ starting argv=… os=linux arch=x86_64 pid=1 host=room-abc
+Pahoa-0.2.2-8073194+ starting argv=… os=linux arch=x86_64 pid=1 host=room-abc
   worker_threads=4 cpu_quota=4 host_cpus=64 memory_limit_bytes=2147483648
 ```
 
 `8073194+` is the source revision, with `+` meaning the tree had uncommitted
-changes. `0.2.1` is every build for months and cannot tell two rooms apart. It
+changes. `0.2.2` is every build for months and cannot tell two rooms apart. It
 comes from git when building from a working tree and from `PAHOA_BUILD_REV`
 otherwise, because the container build has no `.git`. **`argv` has every password
 value replaced with `***`**, matched on the flag name rather than a fixed list.

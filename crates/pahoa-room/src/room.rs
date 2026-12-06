@@ -2869,6 +2869,18 @@ impl Room {
         }
     }
 
+    /// Every slot, **groups and spectators included**, as `MultiServer.py` lists
+    /// it: `player_names` is filled from all of `slot_info` (`:568-570`) and
+    /// `get_players_package` walks that.
+    ///
+    /// This is a name table, not a roster. Clients build their entire
+    /// `player_names` from it (`CommonClient.consume_players_package`) and then
+    /// index it by any slot a packet names — and a hint whose receiving player is
+    /// an item-link group names the group. Filtering this to players made kvui's
+    /// hint tab raise `KeyError` on the group's id, and CommonClient's catch-all
+    /// dropped the connection half a second after every connect. "Who is
+    /// playing" is [`MultiData::player_slots`] and "who may connect" is
+    /// [`MultiData::connectable_slots`]; neither belongs here.
     fn players_package(&self) -> Vec<NetworkPlayer> {
         self.data
             .teams()
@@ -2876,7 +2888,6 @@ impl Room {
                 self.data
                     .slot_info
                     .iter()
-                    .filter(|(_, info)| info.slot_type == SlotType::Player)
                     .map(move |(slot, info)| NetworkPlayer {
                         team,
                         slot: *slot,

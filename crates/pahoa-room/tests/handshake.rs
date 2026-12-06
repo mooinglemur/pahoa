@@ -101,6 +101,71 @@ fn a_valid_connect_is_accepted() {
     assert!(room.client(conn).unwrap().auth);
 }
 
+/// `Connected.players` names every slot, item-link groups and spectators
+/// included, as `MultiServer.py` does: its `player_names` is filled from every
+/// entry in `slot_info` (`MultiServer.py:568-570`) and `get_players_package`
+/// lists all of it.
+///
+/// Clients build their whole `player_names` table from this list and nothing
+/// else (`CommonClient.consume_players_package`), then index it by any slot a
+/// packet names. A hint whose receiving player is a group is the common case:
+/// kvui's hint tab looked up `player_names[154]`, raised `KeyError: 154`, and
+/// CommonClient's catch-all closed the socket — a Minish Cap player was dropped
+/// half a second after every connect, and saw "154" as the error.
+#[test]
+fn connected_names_every_slot_including_groups_and_spectators() {
+    const SYNTH: &str = "SYNTH_2000slot.archipelago";
+    if skip_without(SYNTH) {
+        return;
+    }
+    let data = load(SYNTH).unwrap();
+    let (_, name, game) = first_player(&data);
+    let expected: Vec<(u32, String)> = data
+        .slot_info
+        .iter()
+        .map(|(slot, info)| (*slot, info.name.clone()))
+        .collect();
+    let groups = data
+        .slot_info
+        .values()
+        .filter(|s| s.slot_type == pahoa_multidata::SlotType::Group)
+        .count();
+    let spectators = data
+        .slot_info
+        .values()
+        .filter(|s| s.slot_type == pahoa_multidata::SlotType::Spectator)
+        .count();
+    assert!(groups > 0 && spectators > 0, "the fixture must exercise both");
+
+    let mut room = room_for(data, RoomOptions::default());
+    let conn = ConnId(1);
+    let mut sink = Recorder::default();
+    room.on_connect(conn, &mut sink);
+    sink.clear();
+    room.handle(conn, connect(&name, &game, 0b001), &mut sink);
+
+    let connected = sink
+        .packets_for(conn, &room)
+        .into_iter()
+        .find_map(|p| match p {
+            ServerPacket::Connected(c) => Some(c),
+            _ => None,
+        })
+        .expect("should have been accepted");
+    let mut listed: Vec<(u32, String)> = connected
+        .players
+        .iter()
+        .map(|p| {
+            assert_eq!(p.team, 0);
+            (p.slot, p.name.clone())
+        })
+        .collect();
+    listed.sort();
+    let missing: Vec<_> = expected.iter().filter(|e| !listed.contains(e)).collect();
+    assert!(missing.is_empty(), "Connected.players omits {missing:?}");
+    assert_eq!(listed, expected);
+}
+
 #[test]
 fn an_unknown_slot_name_is_refused() {
     if skip_without(FIXTURE) {
