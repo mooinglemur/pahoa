@@ -135,7 +135,10 @@ fn connected_names_every_slot_including_groups_and_spectators() {
         .values()
         .filter(|s| s.slot_type == pahoa_multidata::SlotType::Spectator)
         .count();
-    assert!(groups > 0 && spectators > 0, "the fixture must exercise both");
+    assert!(
+        groups > 0 && spectators > 0,
+        "the fixture must exercise both"
+    );
 
     let mut room = room_for(data, RoomOptions::default());
     let conn = ConnId(1);
