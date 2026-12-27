@@ -183,12 +183,12 @@ and buy nothing.
 The first event is a banner naming the build, the invocation and the machine:
 
 ```
-Pahoa-0.2.2-8073194+ starting argv=… os=linux arch=x86_64 pid=1 host=room-abc
+Pahoa-0.2.3-8073194+ starting argv=… os=linux arch=x86_64 pid=1 host=room-abc
   worker_threads=4 cpu_quota=4 host_cpus=64 memory_limit_bytes=2147483648
 ```
 
 `8073194+` is the source revision, with `+` meaning the tree had uncommitted
-changes. `0.2.2` is every build for months and cannot tell two rooms apart. It
+changes. `0.2.3` is every build for months and cannot tell two rooms apart. It
 comes from git when building from a working tree and from `PAHOA_BUILD_REV`
 otherwise, because the container build has no `.git`. **`argv` has every password
 value replaced with `***`**, matched on the flag name rather than a fixed list.
@@ -316,9 +316,12 @@ The outbound budget defaults to 288 KiB per slot (three connections each, since
 players commonly run a game client, a text client and a tracker) with a 64 MiB
 floor, so a 2000-slot room gets 562 MiB and a small one gets 64 MiB rather than a
 cap it could never reach. It bounds what may sit queued for clients that have
-stopped reading; a connection past its share is dropped rather than buffered,
-which is safe because the protocol resyncs on reconnect. The room prints the
-figure it derived at startup.
+stopped reading. A connection may burst past its share while the room has budget
+to spare. Once more than half is in use, one over its share is dropped if it has
+drained nothing for ten seconds, and the last quarter is closed to it outright;
+any connection holding a backlog it has not moved in two minutes is dropped
+whatever the room is doing. Dropping is safe because the protocol resyncs on
+reconnect. The room prints the figure it derived at startup.
 
 **`--save-dir` is optional and the room says so loudly when it is missing**:
 without it nothing survives a restart, which is right for a throwaway room and a

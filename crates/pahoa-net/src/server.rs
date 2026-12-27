@@ -81,10 +81,7 @@ impl Server {
         };
         let filtered_addr = filtered.as_ref().map(|(_, addr)| *addr);
 
-        let budget = crate::budget::Budget::new(
-            config.outbound_budget_bytes,
-            config.per_connection_budget_bytes,
-        );
+        let budget = config.budget();
         let shards = Shards::spawn(
             config.shards_resolved(),
             config.shard_queue_depth_resolved(),
@@ -553,9 +550,13 @@ where
     // small chat frames would hit the channel long before the budget and drop
     // connections that were nowhere near their share.
     //
+    // Sized from the *room's* budget, not this connection's share: a connection
+    // may run past its share while the room has budget to spare, and a depth
+    // taken from the share would turn that back into a hard cutoff.
+    //
     // tokio's mpsc does not preallocate, so a generous capacity costs nothing
     // until it is used.
-    let depth = (config.per_connection_budget_bytes / 64).max(256);
+    let depth = (config.outbound_budget_bytes / 64).max(256);
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(depth);
     // Deliberately separate from `out_tx`, and deliberately tiny. A connection
     // is dropped for lagging precisely when `out_tx` is full, so a close
@@ -594,6 +595,7 @@ where
     // reading; without it every writer-decided close reached the actor as an
     // undifferentiated disconnect. See `ActorMsg::Disconnected`.
     let mut writer = {
+        let budget = config.budget();
         let conn_budget = Arc::clone(&conn_budget);
         let pongs = Arc::clone(&pongs);
         let mut keepalive = Keepalive::new(config.ping_interval, config.ping_timeout, pongs);
@@ -631,27 +633,23 @@ where
                 };
                 let result = match out {
                     Outbound::Frame(bytes) => {
-                        let size = bytes.len();
-                        // The write races the forced close, because a peer that
-                        // has stopped reading will fill its receive window and
-                        // leave `write_all` pending forever. Without this the
-                        // signal would be delivered to a task that never
-                        // reaches a `select!` again, which is precisely the
-                        // stuck case it exists to break.
-                        let written = tokio::select! {
-                            biased;
-                            Some(reason) = close_rx.recv() => {
-                                tracing::debug!(%conn, reason, "closing mid-write");
-                                crate::budget::Budget::release(&conn_budget, size);
-                                break reason;
-                            }
-                            written = write_half.write_all(&bytes) => written,
-                        };
+                        let written = write_frame(
+                            &mut write_half,
+                            &bytes,
+                            &mut close_rx,
+                            &budget,
+                            &conn_budget,
+                            conn,
+                        )
+                        .await;
                         // Released once the bytes are the kernel's problem
                         // rather than ours, which is what makes the budget a
                         // measure of what pahoa is actually holding.
-                        crate::budget::Budget::release(&conn_budget, size);
-                        written
+                        crate::budget::Budget::release(&conn_budget, bytes.len());
+                        match written {
+                            Ok(written) => written,
+                            Err(reason) => break reason,
+                        }
                     }
                     Outbound::Close(reason) => {
                         tracing::debug!(%conn, reason, "closing");
@@ -768,6 +766,48 @@ where
     Ok(())
 }
 
+/// How often a write that is not finishing looks up to see whether the room has
+/// run short of budget around it.
+const BACKLOG_CHECK: Duration = Duration::from_secs(1);
+
+/// Write one frame, giving up if the connection has to close first. `Err` is
+/// the reason it does.
+///
+/// The write races the forced close, because a peer that has stopped reading
+/// will fill its receive window and leave `write_all` pending forever. Without
+/// this the signal would be delivered to a task that never reaches a `select!`
+/// again, which is precisely the stuck case it exists to break.
+///
+/// It also checks the connection's own backlog, before the write and then
+/// periodically during it. See [`crate::budget::Budget::backlog_must_go`].
+async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
+    out: &mut W,
+    bytes: &[u8],
+    close: &mut mpsc::Receiver<&'static str>,
+    budget: &crate::budget::Budget,
+    held: &crate::budget::ConnBudget,
+    conn: ConnId,
+) -> Result<io::Result<()>, &'static str> {
+    let write = out.write_all(bytes);
+    tokio::pin!(write);
+    loop {
+        if let Some(refused) = budget.backlog_must_go(held) {
+            tracing::debug!(?refused, "giving up a backlog");
+            crate::shard::announce_lagged(conn, refused.as_text());
+            return Err("too slow");
+        }
+        tokio::select! {
+            biased;
+            Some(reason) = close.recv() => {
+                tracing::debug!(%conn, reason, "closing mid-write");
+                return Err(reason);
+            }
+            written = &mut write => return Ok(written),
+            () = tokio::time::sleep(BACKLOG_CHECK) => {}
+        }
+    }
+}
+
 /// Act on one inbound message. Returns `Some(reason)` when the connection is
 /// finished.
 async fn handle_event(
@@ -855,4 +895,58 @@ pub fn build_runtime(config: &NetConfig) -> io::Result<tokio::runtime::Runtime> 
 /// Convenience for embedding a room in an existing runtime.
 pub async fn serve(room: Room, config: NetConfig) -> io::Result<Arc<Server>> {
     Ok(Arc::new(Server::start(room, config).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::testing::exclusive_async;
+    use crate::budget::{Budget, ConnBudget};
+
+    /// Write to a peer that never reads, holding `held` bytes of a 1 KiB share,
+    /// and have the rest of the room fill up once the write is stuck.
+    ///
+    /// Nothing further is queued for the connection, which is the point: the
+    /// admission check never gets another look at it.
+    async fn stuck_write_as_the_room_fills(held: usize) -> Option<&'static str> {
+        const LIMIT: usize = 1 << 20;
+        let budget = Budget::new(LIMIT, 1024);
+        let conn = ConnBudget::default();
+        for _ in 0..held / 512 {
+            assert!(budget.reserve(&conn, 512), "the room is quiet");
+        }
+
+        let (mut out, _peer) = tokio::io::duplex(16);
+        let (_close_tx, mut close_rx) = mpsc::channel(1);
+        let frame = [0u8; 512];
+        let write = write_frame(&mut out, &frame, &mut close_rx, &budget, &conn, ConnId(0));
+        tokio::pin!(write);
+
+        // Quiet room: stuck, over its share or not, and left alone.
+        let quiet = tokio::time::timeout(BACKLOG_CHECK * 3 / 2, &mut write).await;
+        assert!(quiet.is_err(), "gave up in a quiet room: {quiet:?}");
+
+        assert!(budget.reserve(&ConnBudget::default(), LIMIT - LIMIT / 4));
+        match tokio::time::timeout(BACKLOG_CHECK * 3 / 2, &mut write).await {
+            Ok(Err(reason)) => Some(reason),
+            Ok(Ok(written)) => panic!("nothing was reading, yet: {written:?}"),
+            Err(_) => None,
+        }
+    }
+
+    /// **A backlog that was fine when it was queued is judged again when the
+    /// room fills up around it.** Otherwise a slow client keeps its excess until
+    /// something new happens to be queued for it, and the clients refused in the
+    /// meantime are the ones within their share.
+    #[tokio::test]
+    async fn a_backlog_over_its_share_goes_when_the_room_fills_up_later() {
+        let _guard = exclusive_async().await;
+        assert_eq!(stuck_write_as_the_room_fills(4096).await, Some("too slow"));
+    }
+
+    #[tokio::test]
+    async fn a_backlog_within_its_share_stays_when_the_room_fills_up() {
+        let _guard = exclusive_async().await;
+        assert_eq!(stuck_write_as_the_room_fills(1024).await, None);
+    }
 }

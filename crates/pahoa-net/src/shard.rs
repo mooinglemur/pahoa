@@ -768,6 +768,13 @@ fn mark_gone(members: &mut HashMap<ConnId, Member>, gone: &[ConnId]) {
     }
 }
 
+/// Count and log a lag disconnect. Shared with the connection's writer, which
+/// reaches the same verdict about a backlog it already holds.
+pub(crate) fn announce_lagged(conn: ConnId, why: &'static str) {
+    crate::metrics::record_lag_disconnect();
+    tracing::info!(%conn, reason = why, "dropping a connection that cannot keep up");
+}
+
 /// Close out the connections that could not keep up.
 fn mark_lagged(members: &mut HashMap<ConnId, Member>, lagged: &[(ConnId, &'static str)]) {
     for (conn, why) in lagged {
@@ -776,8 +783,7 @@ fn mark_lagged(members: &mut HashMap<ConnId, Member>, lagged: &[(ConnId, &'stati
                 continue;
             }
             m.lagged = true;
-            crate::metrics::record_lag_disconnect();
-            tracing::info!(%conn, reason = why, "dropping a connection that cannot keep up");
+            announce_lagged(*conn, why);
             // Out of band, unconditionally. This connection is lagged, so its
             // writer is by definition behind: queuing the close would put it
             // after work that is not moving. See `force_close`.
@@ -1315,11 +1321,15 @@ mod tests {
     #[test]
     fn a_refusal_says_which_bound_it_hit() {
         let _guard = exclusive();
-        let budget = Budget::new(1 << 30, 1024);
+        // Small enough that a second share is past three quarters of the room.
+        let budget = Budget::new(2048, 1024);
         let conn = ConnHandle::default();
         assert!(budget.reserve(&conn, 1024));
         let why = budget.reserve_reported(&conn, 1024).unwrap_err();
-        assert_eq!(why.as_text(), "over its own share");
+        assert_eq!(
+            why.as_text(),
+            "over its own share while the room is short of outbound budget"
+        );
 
         let tight = Budget::new(512, 1 << 20);
         let other = ConnHandle::default();

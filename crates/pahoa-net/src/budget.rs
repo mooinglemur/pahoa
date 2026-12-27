@@ -32,6 +32,11 @@
 //! 6000 connections a naive 8 MiB each would be 48 GB, so the per-connection
 //! number has to stay small and the global one is what actually protects the
 //! process.
+//!
+//! The share is therefore what a connection is *guaranteed*, not a line it is
+//! dropped for crossing: while the room has budget to spare it may burst past
+//! it, and only when budget runs short do the connections over their share give
+//! way first.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -60,6 +65,15 @@ use std::time::Instant;
 /// The keepalive catches a peer that is simply gone, in a fifth of this; what
 /// this catches is the rarer case of a peer that answers pings and never reads.
 const STALL_DEADLINE_MS: u64 = 120_000;
+
+/// The same deadline for a connection that is **over its share while the room
+/// is crowded**: the one that has to give something up first.
+///
+/// Still a deadline rather than an immediate cutoff, because bytes queued a few
+/// milliseconds ago say nothing about whether the client will read them. Long
+/// enough for one large frame to reach an ordinary link, since progress is only
+/// recorded when a frame completes.
+const CROWDED_DEADLINE_MS: u64 = 10_000;
 
 /// Monotonic milliseconds since the process started.
 ///
@@ -101,11 +115,16 @@ pub fn peak_bytes() -> usize {
 /// and they are not the same problem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
-    /// This connection is holding a full share of ordinary traffic.
+    /// This connection is past its share of ordinary traffic **and** the room is
+    /// short enough of budget for that to matter. Never the share alone.
     Share {
         counted: usize,
         size: usize,
         share: usize,
+        /// What the room would have held with this frame admitted.
+        room: usize,
+        limit: usize,
+        stalled_ms: u64,
     },
     /// The room as a whole is out of outbound budget.
     RoomBudget {
@@ -121,7 +140,7 @@ pub enum Refused {
 impl Refused {
     pub fn as_text(self) -> &'static str {
         match self {
-            Self::Share { .. } => "over its own share",
+            Self::Share { .. } => "over its own share while the room is short of outbound budget",
             Self::RoomBudget { .. } => "the room is out of outbound budget",
             Self::Stalled { .. } => "it has not drained anything in two minutes",
         }
@@ -217,10 +236,6 @@ impl Budget {
     /// queue is full, and those have completely different fixes. Reading it off
     /// a log line beats reasoning about which one it must have been.
     pub fn reserve_reported(&self, conn: &ConnBudget, size: usize) -> Result<(), Refused> {
-        // Per-connection first, so one client hitting its own ceiling is
-        // attributed to that client rather than to whoever happens to be next
-        // when the global budget runs out.
-        //
         // The oversize allowance is what makes a large *single* message
         // deliverable at all. Without it any packet bigger than the share was
         // undeliverable by construction, and one routinely is: `GetDataPackage`
@@ -252,33 +267,52 @@ impl Budget {
         // connections, one reply of 6.19 MB against a 256 KiB share) that rule
         // closed healthy clients in a reconnect loop.
         //
-        // What remains is the rule that was always doing the real work: a
-        // connection may hold one share of *ordinary* traffic, and anything
-        // larger than a share is not accumulation but a single legitimate
-        // payload. `counted` excludes those, so a client that stops draining is
-        // still caught by its ordinary backlog, and the room is still bounded
-        // by `limit`, the cap documented as the one that protects the process.
+        // So anything larger than a share is not accumulation but a single
+        // legitimate payload, and `counted` excludes it. The room is still
+        // bounded by `limit`, the cap documented as the one that protects the
+        // process.
+        //
         // **The judgement about the client**, as opposed to the two limits
         // below it, which are judgements about memory. A connection draining
         // steadily is keeping up no matter how deep its queue; one that has
         // moved nothing in two minutes is not, however shallow.
-        if let Some(stalled) = conn.stalled_for()
-            && stalled > STALL_DEADLINE_MS
-        {
+        let stalled_ms = conn.stalled_for().unwrap_or(0);
+        if stalled_ms > STALL_DEADLINE_MS {
             return Err(Refused::Stalled {
-                stalled_ms: stalled,
+                stalled_ms,
                 deadline_ms: STALL_DEADLINE_MS,
             });
         }
+        let total = QUEUED.fetch_add(size, Ordering::Relaxed) + size;
+        // **Being over the share costs nothing while the room has budget to
+        // spare.** The share used to be a hard cutoff, which dropped a client
+        // for the size of what the server had queued to it milliseconds
+        // earlier. Refunct found that by fetching the data package twice at
+        // once: some 700 KB queued against a 522 KB share, in a room with
+        // 64 MiB of budget and nothing else to spend it on.
+        //
+        // So the share decides who gives way when budget is short:
+        //
+        // - past half the budget, a connection over its share has to be moving,
+        //   on the shorter of the two deadlines;
+        // - the last quarter is closed to a backlog over its share, so it
+        //   cannot run the budget out from under everyone else.
+        //
+        // Checked ahead of the global limit, so the refusal is attributed to
+        // the connection that is over rather than to the room.
         let oversized = size > self.per_connection && counted < self.per_connection;
-        if !oversized && counted + size > self.per_connection {
+        let over_share = !oversized && counted + size > self.per_connection;
+        if over_share && self.must_give_way(total, stalled_ms) {
+            QUEUED.fetch_sub(size, Ordering::Relaxed);
             return Err(Refused::Share {
                 counted,
                 size,
                 share: self.per_connection,
+                room: total,
+                limit: self.limit,
+                stalled_ms,
             });
         }
-        let total = QUEUED.fetch_add(size, Ordering::Relaxed) + size;
         if total > self.limit {
             QUEUED.fetch_sub(size, Ordering::Relaxed);
             return Err(Refused::RoomBudget {
@@ -312,6 +346,39 @@ impl Budget {
             conn.oversize.fetch_add(size, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Whether a connection **already known to be over its share** has to go,
+    /// with the room holding `total`.
+    fn must_give_way(&self, total: usize, stalled_ms: u64) -> bool {
+        let crowded = total > self.limit / 2;
+        let last_quarter = total > self.limit - self.limit / 4;
+        last_quarter || (crowded && stalled_ms > CROWDED_DEADLINE_MS)
+    }
+
+    /// Whether the backlog this connection **already holds** has become a
+    /// problem, by the same rule that admits new frames.
+    ///
+    /// Admission alone is not enough. A connection let past its share while the
+    /// room was quiet may be draining slowly when the room fills up, and it is
+    /// only judged again when something new is queued for it. Until then the
+    /// budget it sits on is taken from everyone else. Its writer asks instead,
+    /// because the writer is what a slow connection keeps busy.
+    pub fn backlog_must_go(&self, conn: &ConnBudget) -> Option<Refused> {
+        let queued = conn.queued.load(Ordering::Relaxed);
+        let counted = queued.saturating_sub(conn.oversize.load(Ordering::Relaxed));
+        let room = queued_bytes();
+        let stalled_ms = conn.stalled_for().unwrap_or(0);
+        (counted > self.per_connection && self.must_give_way(room, stalled_ms)).then_some(
+            Refused::Share {
+                counted,
+                size: 0,
+                share: self.per_connection,
+                room,
+                limit: self.limit,
+                stalled_ms,
+            },
+        )
     }
 
     /// Give the room back, once the bytes have reached the socket.
@@ -434,6 +501,79 @@ mod tests {
 
     use super::testing::exclusive;
 
+    /// Have the rest of the room hold `bytes` of the budget.
+    ///
+    /// The share only binds when the room is short, so a test about the share
+    /// has to make it short. Undone by the next `exclusive()`.
+    fn others_hold(bytes: usize) {
+        QUEUED.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// **Size alone never drops a client while the room has budget to spare.**
+    #[test]
+    fn a_connection_may_burst_past_its_share_in_a_quiet_room() {
+        let _guard = exclusive();
+        let budget = Budget::new(64 << 20, 256 * 1024);
+        let conn = ConnBudget::default();
+
+        // Sixteen shares, none of it drained, and even a slow start forgiven.
+        for frame in 0..64 {
+            assert!(budget.reserve(&conn, 64 * 1024), "frame {frame} refused");
+        }
+        conn.backdate(CROWDED_DEADLINE_MS * 2);
+        assert!(budget.reserve(&conn, 64 * 1024));
+    }
+
+    /// **In a crowded room, over its share is judged on the clock.** What was
+    /// queued a moment ago is not evidence; ten seconds of nothing moving is.
+    #[test]
+    fn a_crowded_room_drops_a_connection_over_its_share_only_once_it_stops_moving() {
+        let _guard = exclusive();
+        const LIMIT: usize = 1 << 20;
+        let budget = Budget::new(LIMIT, 1024);
+        others_hold(LIMIT / 2);
+
+        let over = ConnBudget::default();
+        assert!(budget.reserve(&over, 1024));
+        assert!(
+            budget.reserve(&over, 512),
+            "dropped for the size of what was queued a moment ago"
+        );
+
+        over.backdate(CROWDED_DEADLINE_MS + 1_000);
+        let refused = budget.reserve_reported(&over, 512).unwrap_err();
+        assert!(matches!(refused, Refused::Share { .. }), "{refused:?}");
+
+        // Draining anything at all buys it another ten seconds.
+        Budget::release(&over, 256);
+        assert!(budget.reserve(&over, 512));
+
+        // And one within its share is not held to the shorter deadline.
+        let within = ConnBudget::default();
+        assert!(budget.reserve(&within, 512));
+        within.backdate(CROWDED_DEADLINE_MS + 1_000);
+        assert!(budget.reserve(&within, 512));
+    }
+
+    /// **The last quarter is not available to a hoarder**, however recently it
+    /// moved, so everyone else can still be sent their own traffic.
+    #[test]
+    fn a_connection_over_its_share_cannot_exhaust_the_room() {
+        let _guard = exclusive();
+        const LIMIT: usize = 1 << 20;
+        let budget = Budget::new(LIMIT, 1024);
+
+        let hoarder = ConnBudget::default();
+        while budget.reserve(&hoarder, 1024) {}
+        assert_eq!(queued_bytes(), LIMIT - LIMIT / 4);
+
+        let neighbor = ConnBudget::default();
+        assert!(
+            budget.reserve(&neighbor, 1024),
+            "a client within its share was refused because of another's backlog"
+        );
+    }
+
     /// `GetDataPackage` on a 35-game seed is 2.5 MiB against a 256 KiB share.
     /// Before the progress guarantee it could never be sent, so asking for the
     /// data package disconnected the client for being "too slow" while idle.
@@ -450,6 +590,7 @@ mod tests {
 
         // And it must not lock out what queues up behind it: the oversize
         // message is not counted against the share for later admissions.
+        others_hold(3 << 18);
         assert!(budget.reserve(&conn, 512));
         assert!(budget.reserve(&conn, 512));
         assert!(!budget.reserve(&conn, 1), "the share itself still applies");
@@ -467,6 +608,7 @@ mod tests {
         assert_eq!(conn.oversize.load(Ordering::Relaxed), 0);
 
         // Back to an ordinary share, with no leftover allowance.
+        others_hold(3 << 18);
         assert!(budget.reserve(&conn, 1024));
         assert!(!budget.reserve(&conn, 1));
     }
@@ -486,6 +628,7 @@ mod tests {
     fn only_a_connection_at_its_share_is_refused_the_oversize_allowance() {
         let _guard = exclusive();
         let budget = Budget::new(1 << 20, 1024);
+        others_hold(3 << 18);
 
         // Mid-drain: a little queued, nowhere near the share.
         let draining = ConnBudget::default();
@@ -567,6 +710,7 @@ mod tests {
         // having quietly become permanent: once the payload drains, the
         // connection is back to an ordinary share.
         Budget::release(&conn, 340_000);
+        others_hold(48 << 20);
         assert!(budget.reserve(&conn, 262_144), "a full ordinary share");
         assert!(
             !budget.reserve(&conn, 1),
@@ -622,6 +766,40 @@ mod tests {
             assert!(
                 budget.reserve(&plain, 442_000),
                 "uncompressed data-package piece {piece} refused"
+            );
+        }
+    }
+
+    /// **A client that fetches the package twice at once must not be dropped.**
+    ///
+    /// Refunct requests every game in one burst and also walks the same list
+    /// backwards, one more request per reply. On a live five-slot room where
+    /// one game was four fifths of the package, the third reply asked for that
+    /// game again with its first copy still in flight, and the client was
+    /// dropped half a second after every connect.
+    #[test]
+    fn a_data_package_fetched_twice_at_once_does_not_drop_the_client() {
+        let _guard = exclusive();
+        // Reply sizes measured from that room, in the order it lists its games.
+        const REPLIES: [usize; 6] = [200, 1_772, 9_740, 56_752, 341_632, 7_303];
+        let share = crate::per_connection_budget_for(REPLIES.iter().sum());
+        let budget = Budget::new(64 << 20, share);
+        let conn = ConnBudget::default();
+
+        // The burst, and the walk's first request, which waits for nothing.
+        let mut walk = REPLIES.iter().rev();
+        for size in REPLIES.iter().chain(walk.next()) {
+            assert!(budget.reserve(&conn, *size), "burst reply refused");
+        }
+        // Each small reply that lands asks for one more. The large one is
+        // still being written, so nothing behind it drains.
+        for landed in &REPLIES[..4] {
+            Budget::release(&conn, *landed);
+            let size = *walk.next().expect("six games, five requests at most");
+            assert!(
+                budget.reserve(&conn, size),
+                "second copy of a {size}-byte reply refused; the client is \
+                 dropped for fetching the data package twice"
             );
         }
     }
@@ -763,10 +941,11 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_is_capped_by_its_own_share() {
+    fn a_connection_is_capped_by_its_own_share_when_budget_is_short() {
         let _guard = exclusive();
         let budget = Budget::new(1 << 20, 1024);
         let conn = ConnBudget::default();
+        others_hold(3 << 18);
 
         assert!(budget.reserve(&conn, 512));
         assert!(budget.reserve(&conn, 512));

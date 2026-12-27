@@ -219,6 +219,14 @@ impl NetConfig {
     }
 }
 
+impl NetConfig {
+    /// The two limits as the type that enforces them. The counters behind it
+    /// are process-wide, so every copy judges the same room.
+    pub(crate) fn budget(&self) -> crate::budget::Budget {
+        crate::budget::Budget::new(self.outbound_budget_bytes, self.per_connection_budget_bytes)
+    }
+}
+
 /// The outbound budget for a room of this size.
 ///
 /// The cap exists so a room survives clients that stop reading, so the size
@@ -454,6 +462,11 @@ pub fn shard_queue_bytes(shards: usize, depth: usize) -> usize {
 /// with it. Sized against the *uncompressed* package because a client that does
 /// not negotiate deflate receives exactly that, and it is the same client most
 /// likely to be on the slow link that makes the window long.
+///
+/// **This is what a connection is guaranteed, not a line it is dropped for
+/// crossing.** Going over it matters only once the room is short of outbound
+/// budget; see [`crate::budget::Budget::reserve_reported`]. So it does not have
+/// to predict how many copies of the package a client will ask for at once.
 ///
 /// The global budget remains the real protection, and
 /// [`outbound_budget_for`] sizes it for several of these at once.
